@@ -2222,10 +2222,14 @@ async function baseRows(env) {
 async function originHome(env) {
   if (HOME_CACHE && Date.now() - HOME_CACHE.at < 60000) return HOME_CACHE.html;
   try {
-    const r = await fetch(env.SITE_ORIGIN + "/", { headers: { "Accept": "text/html" } });
+    // Asked for with something after the ?, which the route for the bare / does not match: the answer is the file on
+    // GitHub Pages. The hourly job doesn't run on the site's own address, so a plain / from it is an ordinary visit
+    // and comes back through that route as the kept page itself, which is not the file.
+    const r = await fetch(env.SITE_ORIGIN + "/?file=index", { headers: { "Accept": "text/html" } });
     if (!r.ok) throw new Error("homepage: status " + r.status);
     const text = await r.text();
     if (text.indexOf("</html>") < 0) throw new Error("homepage: incomplete");
+    if (text.indexOf('<script id="asr-data"') >= 0) throw new Error("homepage: got a kept page, not the file");
     HOME_CACHE = { at: Date.now(), html: text };
     return text;
   } catch (e) {
