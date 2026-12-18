@@ -422,6 +422,7 @@ body.print-log #logSec{padding-top:0}
 </div></aside>
 
 <main class="wrap" id="main" tabindex="-1">
+<noscript><p class="notice on">This page draws its charts, calendar and search with JavaScript, which is off in this browser. The whole record is still readable without it: <a href="/archive/">every entry, by year</a> and <a href="/water-interruptions/">the water report</a>. <span lang="es">Esta página usa JavaScript para sus gráficas, calendario y búsqueda. Sin él, el registro completo sigue disponible: <a href="/archive/?lang=es">todas las entradas, por año</a> y <a href="/water-interruptions/?lang=es">el informe del agua</a>.</span></p></noscript>
 <p class="notice" id="liveNotice" data-i18n="liveNotice">Live additions could not be loaded just now; this is the archived record. Refresh in a minute.</p>
 
 <div class="scope" id="scope">
@@ -686,7 +687,12 @@ function cleanTitle(s){
   s=String(s||"").replace(/^\s*((fwd?|re|fw)\s*:\s*)+/i,"").replace(/^\s*subject\s*:\s*/i,"").replace(/^\s*atlantic\s+station\s*(?::|-|–|—)\s*/i,"").replace(/\s+/g," ").trim();
   var letters=s.replace(/[^A-Za-z]/g,""),upper=s.replace(/[^A-Z]/g,"");
   if(letters.length>=6&&upper.length/letters.length>0.7)s=sentenceCase(s);
-  s=s.replace(/(\d)\s*-\s*(\d)/g,"$1–$2").replace(/\s+-\s+/g," – ").replace(/\s*!+$/,"").replace(/\s*\.\s*(to be restored soon)$/i,": $1");
+  s=s.replace(/(\d)\s*-\s*(\d)/g,"$1–$2").replace(/\s+-\s+/g," – ").replace(/\s*!+$/,"");
+  // Capitals in only the first half ("SMELL OF SMOKE ON 17TH FLOOR – Immediately cease smoking") are calmed there
+  var k=s.indexOf(" – ");
+  if(k>0){var a=s.slice(0,k),al=a.replace(/[^A-Za-z]/g,""),au=a.replace(/[^A-Z]/g,"");if(al.length>=6&&au.length/al.length>0.7)s=sentenceCase(a)+s.slice(k);}
+  // Two sentences in one subject: the second starts with a capital too, except the building's usual tail
+  s=s.replace(/\s*\.\s*(to be restored (?:soon|shortly|momentarily))$/i,function(m,a){return ": "+a.toLowerCase();}).replace(/([a-z]{3,}[.!?] +)([a-z])/g,function(m,a,b){return a+b.toUpperCase();});
   return s||"Building notice";
 }
 function cleanText(x){
@@ -761,7 +767,7 @@ var lb=document.getElementById("lb"),lbImg=lb.querySelector("img"),lbReturn=null
 function openLb(src,alt){lbReturn=document.activeElement;lbImg.src=src;lbImg.alt=alt||"";lb.classList.add("on");document.getElementById("lbClose").focus();}
 function closeLb(){if(!lb.classList.contains("on"))return;lb.classList.remove("on");lbImg.removeAttribute("src");if(lbReturn&&lbReturn.focus)lbReturn.focus();}
 lb.addEventListener("click",function(e){if(e.target!==lbImg)closeLb();});
-document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeLb();hideTip();}});
+document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeLb();hideTip();}else if(e.key==="Tab"&&lb.classList.contains("on")){e.preventDefault();document.getElementById("lbClose").focus();}});
 document.addEventListener("click",function(e){var b=e.target.closest("[data-zoom]");if(b){e.preventDefault();openLb(b.getAttribute("data-zoom"),b.getAttribute("data-alt"));}});
 function imgUrl(id,thumb){return API+"/img/"+encodeURIComponent(id)+(thumb?"?s=t":"");}
 // An entry's own page when the site serves them (ENTRY_PAGES), otherwise the entry's place in the log

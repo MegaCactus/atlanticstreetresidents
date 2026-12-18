@@ -90,6 +90,11 @@ details fieldset{margin-top:6px}
 .done li{margin:0 0 4px}
 .done a{color:var(--ink)}
 .hp{position:absolute;left:-9999px;top:-9999px}
+.photomsg{font-size:15px;color:var(--bad);margin:10px 0 0;max-width:60ch}
+.photomsg:empty{display:none}
+.note{font-size:15px;color:var(--muted);margin:14px 0 0;padding:10px 14px;border-left:3px solid var(--amber);background:var(--paper);border-radius:0 8px 8px 0;max-width:60ch}
+.note button{font:inherit;background:none;border:0;padding:0;color:var(--ink);text-decoration:underline;text-underline-offset:3px;cursor:pointer;min-height:24px}
+.noscript{border-left-color:var(--bad);color:var(--ink)}
 </style>
 </head>
 <body>
@@ -98,6 +103,8 @@ details fieldset{margin-top:6px}
 <main class="wrap" id="main" tabindex="-1">
 <h1 data-i18n="h1">Add your ticket or report</h1>
 <p class="lead" data-i18n="lead">A maintenance ticket is a problem inside your apartment that you reported to the building. A building issue is anything happening in the building you want on the record, with photos. Everything is reviewed before it appears.</p>
+<noscript><p class="note noscript">This form needs JavaScript to send. Turn it on for this site, or email your report to notices@atlanticstreetresidents.com.<br><span lang="es">Este formulario necesita JavaScript para enviar. Actívelo para este sitio, o envíe su reporte por correo a notices@atlanticstreetresidents.com.</span></p></noscript>
+<p class="note" id="draftNote" hidden><span data-i18n="draft.back">What you had typed is back.</span> <button type="button" id="draftClear" data-i18n="draft.clear">Start over</button></p>
 
 <form id="form" novalidate>
 <fieldset class="choices kind" id="kindSet"><legend class="sr-only" data-i18n="kind.legend">What are you adding?</legend>
@@ -186,6 +193,7 @@ details fieldset{margin-top:6px}
 <p class="hint" id="photoHint" data-i18n="photos.hint">Up to three. They are resized and stripped of location and device data before they leave your phone.</p>
 <label class="drop" id="drop"><span data-i18n="photos.drop">Tap to add photos, or drop them here</span><input type="file" id="file" accept="image/*" multiple aria-describedby="photoHint"></label>
 <div class="thumbs" id="thumbs"></div>
+<p class="photomsg" id="photoMsg" role="status" aria-live="polite"></p>
 </fieldset>
 <fieldset>
 <label class="lbl" for="contact" data-i18n="contact">Email, if you want a reply (never published)</label>
@@ -229,7 +237,10 @@ var I18N={en:{
 "by":"Post this report as","by.anon":"Anonymous","by.name":"With my name","by.nameLabel":"Name as it should appear",
 "more":"Add photos or an email for replies","photos":"Photos","photos.hint":"Up to three. They are resized and stripped of location and device data before they leave your phone.","photos.drop":"Tap to add photos, or drop them here","photo.alt":"Selected photo {n}","photo.remove":"Remove photo {n}","contact":"Email, if you want a reply (never published)",
 "send":"Send for review","sending":"Sending…","sendingPhotos":"Sending with {n} photo(s)…",
-"err.title":"Give it a one-line title first.","err.text":"Add a few words of detail (at least 10 characters).","err.cat":"Choose a category.","err.where":"Choose where it happened.","err.unit":"That looks like a unit number. Remove it so the record stays anonymous.","err.end":"The fix date can't be before the start date.","err.net":"Something went wrong. Check your connection and try again.",
+"err.title":"Give it a one-line title first.","err.text":"Add a few words of detail (at least 10 characters).","err.cat":"Choose a category.","err.where":"Choose where it happened.","err.unit":"That looks like a unit number. Remove it so the record stays anonymous.","err.end":"The fix date can't be before the start date.","err.net":"It did not send. Check your connection and press Send again; what you typed is still here.",
+"err.server":"The site could not take your report just now. Wait a minute and press Send again; what you typed is still here.","err.slow":"This is taking too long, so it was stopped. Check your connection and press Send again.","err.rate":"Too many reports have come from this connection in the last hour. Try again in an hour.","err.paused":"New reports are paused while the review queue catches up. Try again tomorrow.","err.large":"That is too much to send at once. Remove a photo and press Send again.","err.photo":"A photo is still too large after shrinking. Remove it, or add a smaller one.",
+"photo.unread":"“{name}” could not be opened as a photo. If it is a HEIC file from an iPhone, add a screenshot of it instead.","photo.max":"Only three photos fit; the first three were kept.","photo.notimg":"“{name}” is not a photo, so it was left out.",
+"draft.back":"What you had typed is back.","draft.clear":"Start over",
 "done.h":"Held for review","done.p":"Thanks. Here is what happens next:","done.1":"The site's editor gets an email with your submission right away.","done.2":"It is checked for relevance and for anything that could identify a resident.","done.3t":"Once approved, it appears in the <a href=\"./#you-h\">resident maintenance tickets</a> and the full log.","done.3r":"Once approved, it appears under <a href=\"./#rep-h\">reported building issues</a>.","done.back":"Back to the record","done.again":"Add another"
 },es:{
 "skip":"Ir al formulario","back":"Volver al registro","backShort":"← Registro","lang.other":"English","h1":"Agregue su solicitud o reporte","lead":"Una solicitud de mantenimiento es un problema dentro de su apartamento que reportó al edificio. Un problema del edificio es cualquier cosa que esté pasando en el edificio y que quiera dejar registrada, con fotos. Todo se revisa antes de publicarse.",
@@ -242,7 +253,10 @@ var I18N={en:{
 "by":"Publicar este reporte como","by.anon":"Anónimo","by.name":"Con mi nombre","by.nameLabel":"Nombre como debe aparecer",
 "more":"Agregar fotos o un correo para respuestas","photos":"Fotos","photos.hint":"Hasta tres. Se reducen y se les quitan los datos de ubicación y del dispositivo antes de salir de su teléfono.","photos.drop":"Toque para agregar fotos, o suéltelas aquí","photo.alt":"Foto seleccionada {n}","photo.remove":"Quitar la foto {n}","contact":"Correo, si quiere una respuesta (nunca se publica)",
 "send":"Enviar para revisión","sending":"Enviando…","sendingPhotos":"Enviando con {n} foto(s)…",
-"err.title":"Primero escriba un título de una línea.","err.text":"Agregue algunos detalles (al menos 10 caracteres).","err.cat":"Elija una categoría.","err.where":"Elija dónde ocurrió.","err.unit":"Eso parece un número de apartamento. Quítelo para que el registro siga siendo anónimo.","err.end":"La fecha de arreglo no puede ser anterior a la de inicio.","err.net":"Algo salió mal. Revise su conexión e inténtelo de nuevo.",
+"err.title":"Primero escriba un título de una línea.","err.text":"Agregue algunos detalles (al menos 10 caracteres).","err.cat":"Elija una categoría.","err.where":"Elija dónde ocurrió.","err.unit":"Eso parece un número de apartamento. Quítelo para que el registro siga siendo anónimo.","err.end":"La fecha de arreglo no puede ser anterior a la de inicio.","err.net":"No se envió. Revise su conexión y pulse Enviar otra vez; lo que escribió sigue aquí.",
+"err.server":"El sitio no pudo recibir su reporte en este momento. Espere un minuto y pulse Enviar otra vez; lo que escribió sigue aquí.","err.slow":"Está tardando demasiado, así que se detuvo. Revise su conexión y pulse Enviar otra vez.","err.rate":"Han llegado demasiados reportes desde esta conexión en la última hora. Inténtelo de nuevo en una hora.","err.paused":"Los reportes nuevos están en pausa mientras se pone al día la revisión. Inténtelo de nuevo mañana.","err.large":"Es demasiado para enviar de una vez. Quite una foto y pulse Enviar otra vez.","err.photo":"Una foto sigue siendo demasiado grande después de reducirla. Quítela o agregue una más pequeña.",
+"photo.unread":"No se pudo abrir “{name}” como foto. Si es un archivo HEIC de un iPhone, agregue una captura de pantalla de la foto.","photo.max":"Solo caben tres fotos; se conservaron las tres primeras.","photo.notimg":"“{name}” no es una foto, así que se dejó fuera.",
+"draft.back":"Lo que había escrito está de vuelta.","draft.clear":"Empezar de nuevo",
 "done.h":"En revisión","done.p":"Gracias. Esto es lo que sigue:","done.1":"El editor del sitio recibe de inmediato un correo con su envío.","done.2":"Se revisa que sea pertinente y que no tenga nada que identifique a un residente.","done.3t":"Una vez aprobado, aparece en las <a href=\"./#you-h\">solicitudes de mantenimiento de residentes</a> y en el registro completo.","done.3r":"Una vez aprobado, aparece en <a href=\"./#rep-h\">problemas del edificio reportados</a>.","done.back":"Volver al registro","done.again":"Agregar otro"
 }};
 function t(k,v){var s=(I18N[LANG]&&I18N[LANG][k]!=null)?I18N[LANG][k]:(I18N.en[k]!=null?I18N.en[k]:k);if(v)s=s.replace(/\{(\w+)\}/g,function(m,n){return v[n]!=null?v[n]:m;});return s;}
@@ -308,15 +322,60 @@ file.onchange=function(){addFiles(file.files);file.value="";};
 drop.ondragover=function(e){e.preventDefault();drop.classList.add("over");};
 drop.ondragleave=function(){drop.classList.remove("over");};
 drop.ondrop=function(e){e.preventDefault();drop.classList.remove("over");addFiles(e.dataTransfer.files);};
-function addFiles(list){Array.prototype.slice.call(list,0,3-images.length).forEach(function(f){if(f.type.indexOf("image/")!==0)return;compress(f,function(full,small){if(full){images.push(full);thumbs.push(small||"");drawThumbs();}});});}
+function photoSay(msg,more){var el=$("photoMsg");el.textContent=more&&el.textContent?el.textContent+" "+msg:(msg||"");}
+function addFiles(list){
+  var said=[],room=Math.max(0,3-images.length);
+  var pics=Array.prototype.filter.call(list,function(f){if((f.type||"").indexOf("image/")===0||/\.(heic|heif)$/i.test(f.name||""))return true;said.push(t("photo.notimg",{name:f.name||""}));return false;});
+  if(pics.length>room)said.push(t("photo.max"));
+  photoSay(said.join(" "));
+  pics.slice(0,room).forEach(function(f){compress(f,function(full,small){
+    if(!full)return photoSay(t("photo.unread",{name:f.name||""}),true);
+    if(images.length>=3)return photoSay(t("photo.max"));
+    images.push(full);thumbs.push(small||"");drawThumbs();
+  });});
+}
 function encode(img,max,limit){var w=img.naturalWidth,h=img.naturalHeight,s=Math.min(1,max/Math.max(w,h));var c=document.createElement("canvas");c.width=Math.round(w*s);c.height=Math.round(h*s);c.getContext("2d").drawImage(img,0,0,c.width,c.height);var q=0.82,out=c.toDataURL("image/jpeg",q);while(out.length>limit&&q>0.4){q-=0.1;out=c.toDataURL("image/jpeg",q);}return out;}
-function compress(f,cb){var img=new Image(),url=URL.createObjectURL(f);img.onload=function(){URL.revokeObjectURL(url);cb(encode(img,1400,1200000),encode(img,480,160000));};img.onerror=function(){URL.revokeObjectURL(url);cb(null);};img.src=url;}
+function compress(f,cb){var img=new Image(),url=URL.createObjectURL(f);img.onload=function(){URL.revokeObjectURL(url);var full=null,small=null;try{if(img.naturalWidth&&img.naturalHeight){full=encode(img,1400,1200000);small=encode(img,480,160000);}}catch(e){full=null;}cb(full&&full.indexOf("data:image/jpeg")===0?full:null,small);};img.onerror=function(){URL.revokeObjectURL(url);cb(null);};img.src=url;}
 function drawThumbs(){
   thumbsEl.innerHTML=images.map(function(d,i){return '<div><img src="'+(thumbs[i]||d)+'" alt="'+t("photo.alt",{n:i+1})+'"><button type="button" aria-label="'+t("photo.remove",{n:i+1})+'" data-i="'+i+'">×</button></div>';}).join("");
-  Array.prototype.forEach.call(thumbsEl.querySelectorAll("button"),function(b){b.onclick=function(){images.splice(+b.dataset.i,1);thumbs.splice(+b.dataset.i,1);drawThumbs();file.focus();};});
+  Array.prototype.forEach.call(thumbsEl.querySelectorAll("button"),function(b){b.onclick=function(){images.splice(+b.dataset.i,1);thumbs.splice(+b.dataset.i,1);photoSay("");drawThumbs();file.focus();};});
 }
 
 var form=$("form"),status=$("status"),send=$("send");
+// "12B", and "apt 1204", "unit 12b", "unit 17-C" in either language. The reviewer checks every report as well.
+function looksLikeUnit(s){return /(^|[^A-Za-z0-9])[0-9]{1,2}[A-Z]([^A-Za-z0-9]|$)/.test(s)||/\b(apt|apartment|unit|apto|apartamento|unidad)\.?\s*#?\s*(\d{3,4}|\d{1,2}\s?-?\s?[a-z])\b/i.test(s);}
+// What the server said, in the reader's language where the form knows the reason
+function serverSays(r){var k=r&&r.code?"err."+(r.code==="short"?"text":r.code==="bad"?"server":r.code):"";if(k&&I18N.en[k]!=null)return t(k);return LANG==="en"&&r&&r.error?String(r.error):t("err.server");}
+
+// What has been typed is kept in this tab until it is sent, so a reload or a phone that drops the page loses nothing.
+// Photos and the reply address are not kept.
+var DRAFT="asr_draft",draftOff=false,draftTimer=0;
+function draftRead(){try{return JSON.parse(sessionStorage.getItem(DRAFT)||"null");}catch(e){return null;}}
+function draftSave(){
+  if(draftOff)return;
+  var q=function(n){var c=document.querySelector('input[name="'+n+'"]:checked');return c?c.value:"";};
+  var d={kind:kind(),title:$("title").value,text:$("text").value,cat:$("cat").value,catTouched:catTouched,date:$("date").value,still:q("still"),end:$("end").value,where:q("where"),line:q("line"),anon:q("anon"),name:$("name").value};
+  try{if(d.title.trim()||d.text.trim())sessionStorage.setItem(DRAFT,JSON.stringify(d));else sessionStorage.removeItem(DRAFT);}catch(e){}
+}
+function draftClear(){draftOff=true;clearTimeout(draftTimer);try{sessionStorage.removeItem(DRAFT);}catch(e){}}
+function draftRestore(){
+  var d=draftRead();if(!d||typeof d!=="object"||!(String(d.title||"").trim()||String(d.text||"").trim()))return false;
+  var pick=function(n,v){Array.prototype.forEach.call(document.querySelectorAll('input[name="'+n+'"]'),function(r){r.checked=r.value===String(v==null?"":v);});};
+  // The address says which kind to open when it names one (#report, #ticket); otherwise the draft does
+  pickKind(location.hash==="#report"?"report":location.hash==="#ticket"?"ticket":d.kind==="report"?"report":"ticket");
+  $("title").value=String(d.title||"").slice(0,140);$("text").value=String(d.text||"").slice(0,2000);
+  catTouched=!!d.catTouched;if(d.cat)$("cat").value=d.cat;
+  if(/^\d{4}-\d{2}-\d{2}$/.test(d.date||"")&&d.date<=localISO())$("date").value=d.date;
+  pick("still",d.still);$("endWrap").hidden=d.still!=="resolved";if(/^\d{4}-\d{2}-\d{2}$/.test(d.end||""))$("end").value=d.end;
+  if(d.where)pick("where",d.where);
+  pick("line",d.line||"");$("stack").value=d.line||"";
+  pick("anon",d.anon==="0"?"0":"1");$("name").hidden=d.anon!=="0";$("name").value=String(d.name||"").slice(0,60);
+  return true;
+}
+function draftSoon(){clearTimeout(draftTimer);draftTimer=setTimeout(draftSave,400);}
+form.addEventListener("input",draftSoon);form.addEventListener("change",draftSoon);
+window.addEventListener("pagehide",draftSave);
+$("draftClear").onclick=function(){draftClear();location.href="submit.html"+(LANG_SET?"?lang="+LANG:"")+location.hash;};
 function fail(msg,el){status.className="status bad";status.textContent=msg;if(el)el.focus();}
 form.onsubmit=function(e){
   e.preventDefault();
@@ -327,21 +386,28 @@ form.onsubmit=function(e){
   if(!cat)return fail(t("err.cat"),$("cat"));
   var whereEl=document.querySelector('input[name="where"]:checked');
   if(!whereEl)return fail(t("err.where"),document.querySelector('input[name="where"]'));
-  if(/(^|[^A-Za-z0-9])[0-9]{1,2}[A-Z]([^A-Za-z0-9]|$)/.test(title+" "+text))return fail(t("err.unit"),$("text"));
+  if(looksLikeUnit(title))return fail(t("err.unit"),$("title"));
+  if(looksLikeUnit(text))return fail(t("err.unit"),$("text"));
   var still=document.querySelector('input[name="still"]:checked').value,end=still==="resolved"?$("end").value:"",start=$("date").value;
   if(end&&start&&end<start)return fail(t("err.end"),$("end"));
   var anon=document.querySelector('input[name="anon"]:checked').value==="1";
   var body={kind:kind(),title:title,text:text,cat:cat,where:whereEl.value,date:start,status:still,end:end,stack:$("stack").value,anon:anon,name:anon?"":$("name").value.trim(),contact:$("contact").value.trim(),images:images,thumbs:thumbs,website:form.website.value,lang:LANG};
   send.disabled=true;status.textContent=images.length?t("sendingPhotos",{n:images.length}):t("sending");
-  fetch(API+"/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
-  .then(function(r){return r.json();})
-  .then(function(r){
-    if(!r.ok)throw new Error(r.error||t("err.net"));
+  var ctl=window.AbortController?new AbortController():null,slow=setTimeout(function(){if(ctl)ctl.abort();},90000);
+  fetch(API+"/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),signal:ctl?ctl.signal:undefined})
+  .then(function(r){return r.text();})
+  .then(function(txt){
+    clearTimeout(slow);
+    var r=null;try{r=JSON.parse(txt);}catch(e){r=null;}
+    if(!r||typeof r!=="object")throw {say:t("err.server")};   // an error page instead of an answer
+    if(!r.ok)throw {say:serverSays(r)};
+    draftClear();$("draftNote").hidden=true;
     form.hidden=true;document.querySelector(".lead").hidden=true;$("done").hidden=false;window.scrollTo(0,0);$("done").focus();
   })
-  .catch(function(err){send.disabled=false;fail(err.message||t("err.net"));});
+  .catch(function(err){clearTimeout(slow);send.disabled=false;fail(err&&err.say?err.say:(err&&err.name==="AbortError"?t("err.slow"):t("err.net")));});
 };
 pickKind(location.hash==="#report"?"report":"ticket");
+if(draftRestore())$("draftNote").hidden=false;
 applyLang();
 })();
 </script>
