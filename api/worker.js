@@ -19,10 +19,13 @@ export default {
     if (isSiteHost(request, env)) return sitePages(request, env, ctx);
     try { await migrate(env, ctx); } catch (e) { console.log("migration failed: " + (e && e.message)); }
     try {
-      const res = await route(request, env, ctx);
+      // HEAD is GET without the body, for what anyone may read: feed readers, calendar apps and link checkers ask
+      // this way before they fetch, and a 404 here makes them give up on the feed
+      const head = request.method === "HEAD" && HEAD_OK.test(new URL(request.url).pathname);
+      const res = guard(await route(head ? new Request(request.url, { method: "GET", headers: request.headers }) : request, env, ctx));
       // After anything that can change the public record, look at what changed (search engines, email alerts)
       if (request.method === "POST" && /^\/(admin\/act|a|s|g)\/?$/.test(new URL(request.url).pathname) && ctx && ctx.waitUntil) ctx.waitUntil(announce(env, ctx).catch(e => console.log("announce failed: " + (e && e.message))));
-      return res;
+      return head ? new Response(null, { status: res.status, headers: res.headers }) : res;
     }
     catch (e) { return json({ ok: false, error: String(e && e.message || e) }, 500, request); }
   },
@@ -41,6 +44,35 @@ export default {
 };
 
 // ---------- helpers ----------
+const HEAD_OK = /^\/(incidents\/?|calendar\.ics|feed\.xml|img\/[^/]+)?$/;
+// Headers every answer from the API's own address carries. Nothing here may be shown inside another site's frame
+// (the review page and the pages behind the links in the owner's emails act on a click), no browser may guess a
+// file type, and the pages with a signed link in their address never pass that address on to another site.
+// (Not "no-referrer": under it a browser sends "Origin: null" with the review page's own requests, and
+// fromOwnPage below could no longer tell them from a stranger's.)
+function guard(res) {
+  try {
+    const h = res.headers, page = /^text\/html/i.test(h.get("Content-Type") || "");
+    h.set("X-Content-Type-Options", "nosniff");
+    if (page) {
+      h.set("X-Frame-Options", "DENY");
+      h.set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+      h.set("Referrer-Policy", "same-origin");
+      h.set("X-Robots-Tag", "noindex");
+    }
+  } catch (e) { /* a response whose headers can't be changed goes out as it is */ }
+  return res;
+}
+// A change asked of the review page must come from the review page itself. The sign-in cookie is already kept from
+// other sites' requests (SameSite=Lax); this is the second lock, for a browser that does not honour that.
+function fromOwnPage(request) {
+  // Browsers say where a request comes from in a header no page can set; where they do, that settles it
+  const s = request.headers.get("Sec-Fetch-Site");
+  if (s) return s === "same-origin" || s === "none";
+  const o = request.headers.get("Origin");
+  if (!o) return true;
+  try { return o === new URL(request.url).origin; } catch (e) { return false; }
+}
 function cors(request) {
   const o = request.headers.get("Origin") || "";
   const allow = ORIGINS.includes(o) ? o : ORIGINS[0];
@@ -237,12 +269,14 @@ async function route(request, env, ctx) {
   if (path === "/s" && (request.method === "GET" || request.method === "POST")) return statusLink(url, env, request, ctx);
   if (path === "/g" && (request.method === "GET" || request.method === "POST")) return publishHeldLink(url, env, request, ctx);
   if (path === "/admin") return admin(request, env);
+  if (path.startsWith("/admin/") && path !== "/admin/import" && request.method === "POST" && !fromOwnPage(request)) return json({ ok: false, error: "That request did not come from the review page." }, 403);
   if (path === "/admin/login" && request.method === "POST") return adminLogin(request, env);
   if (path === "/admin/logout") return new Response(null, { status: 302, headers: { "Location": "/admin", "Set-Cookie": "asr_admin=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" } });
   if (path === "/admin/list") return adminList(request, env, ctx);
   if (path === "/admin/act" && request.method === "POST") return adminAct(request, env, ctx);
   if (path === "/admin/thumbs" && request.method === "GET") return adminThumbList(request, env);
   if (path === "/admin/thumb" && request.method === "POST") return adminThumb(request, env);
+  if (path === "/admin/export" && request.method === "GET") return adminExport(url, request, env);
   if (path === "/admin/import") return adminImport(request, env, ctx);
   return json({ ok: false, error: "Not found" }, 404, request);
 }
@@ -323,22 +357,23 @@ function fixRecord20261028(p) {
 
 // ---------- submissions ----------
 async function submit(request, env, ctx) {
-  if (+(request.headers.get("Content-Length") || 0) > 8000000) return json({ ok: false, error: "That submission is too large. Try fewer or smaller photos." }, 413, request);
+  if (+(request.headers.get("Content-Length") || 0) > 8000000) return json({ ok: false, code: "large", error: "That submission is too large. Try fewer or smaller photos." }, 413, request);
   const ip = request.headers.get("CF-Connecting-IP") || "0";
   const hour = new Date().toISOString().slice(0, 13);
   const rlKey = "rl:" + ip + ":" + hour;
   const count = parseInt((await env.DB.get(rlKey)) || "0", 10);
-  if (count >= 8) return json({ ok: false, error: "Too many submissions from this connection. Try again in an hour." }, 429, request);
+  if (count >= 8) return json({ ok: false, code: "rate", error: "Too many submissions from this connection. Try again in an hour." }, 429, request);
   await env.DB.put(rlKey, String(count + 1), { expirationTtl: 3600 });
 
   let body;
-  try { body = await request.json(); } catch (e) { return json({ ok: false, error: "The submission could not be read." }, 400, request); }
+  try { body = await request.json(); } catch (e) { return json({ ok: false, code: "bad", error: "The submission could not be read." }, 400, request); }
+  if (!body || typeof body !== "object") return json({ ok: false, code: "bad", error: "The submission could not be read." }, 400, request);
   if (body.website) return json({ ok: true, id: "ok" }, 200, request); // honeypot
 
   const kind = body.kind === "report" ? "report" : "ticket";
   const text = String(body.text || "").trim().slice(0, 2000);
-  if (text.length < 10) return json({ ok: false, error: "Add a short description (at least 10 characters)." }, 400, request);
-  if ((await readListDoc(env, "pend")).length >= PEND_MAX) return json({ ok: false, error: "Submissions are paused while the review queue catches up. Try again tomorrow." }, 503, request);
+  if (text.length < 10) return json({ ok: false, code: "short", error: "Add a short description (at least 10 characters)." }, 400, request);
+  if ((await readListDoc(env, "pend")).length >= PEND_MAX) return json({ ok: false, code: "paused", error: "Submissions are paused while the review queue catches up. Try again tomorrow." }, 503, request);
 
   const imgs = [];
   const list = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
@@ -347,7 +382,7 @@ async function submit(request, env, ctx) {
     const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(list[n] || ""));
     if (!m) continue;
     const bytes = Uint8Array.from(atob(m[2]), c => c.charCodeAt(0));
-    if (bytes.length > 1500000) return json({ ok: false, error: "A photo is too large after compression. Try a smaller one." }, 400, request);
+    if (bytes.length > 1500000) return json({ ok: false, code: "photo", error: "A photo is too large after compression. Try a smaller one." }, 400, request);
     const iid = id();
     await env.DB.put("img:" + iid, bytes, { metadata: { ct: m[1] } });
     const t = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(thumbs[n] || ""));
@@ -385,6 +420,9 @@ async function submit(request, env, ctx) {
   item.contact = String(body.contact || "").trim().slice(0, 120);
   item.stack = cleanStack(body.stack);
   if (body.lang === "es") item.lang = "es";
+  // The form stops the plain cases of a unit number before sending; whatever arrives anyway is marked for the
+  // reviewer (never refused, and the mark is never published)
+  if (UNIT_HINT.test((item.s || item.title) + " " + text)) item.flag = "unit";
 
   await mutateDoc(env, "pend", pend => { if (!pend.some(x => x.id === item.id)) pend.unshift(item); }, ctx);
 
@@ -394,19 +432,28 @@ async function submit(request, env, ctx) {
     const photos = imgs.map(i => env.API_ORIGIN + "/img/" + i).join("\n");
     const still = item.state === "open" ? "yes" : item.state === "resolved" ? "no, fixed" + (item.end ? " on " + item.end : "") : "not sure";
     await sendMail(env, "[Review] New " + kind + ": " + (item.s || item.title),
-      "A new " + kind + " is waiting for review.\n\nWhat: " + (item.s || item.title) + "\nWhere: " + (item.w || item.where) + (item.stack ? " (" + item.stack + " line)" : "") + "\nDate: " + item.d + "\nStill happening: " + still + "\nCategory: " + item.cat + (kind === "report" ? "\nBy: " + (item.anon ? "anonymous" : item.name || "(no name)") : "") + (item.contact ? "\nContact: " + item.contact : "") + (item.lang === "es" ? "\nSent from the Spanish form" : "") + "\n\n" + text + "\n\nPhotos:\n" + (photos || "none") + "\n\nApprove: " + approve + "\nReject: " + reject + "\n\nOr open the review page: " + env.API_ORIGIN + "/admin\n");
+      "A new " + kind + " is waiting for review.\n\nWhat: " + (item.s || item.title) + "\nWhere: " + (item.w || item.where) + (item.stack ? " (" + item.stack + " line)" : "") + "\nDate: " + item.d + "\nStill happening: " + still + "\nCategory: " + item.cat + (kind === "report" ? "\nBy: " + (item.anon ? "anonymous" : item.name || "(no name)") : "") + (item.contact ? "\nContact: " + item.contact : "") + (item.lang === "es" ? "\nSent from the Spanish form" : "") + (item.flag === "unit" ? "\nCheck before approving: the words may name an apartment." : "") + "\n\n" + text + "\n\nPhotos:\n" + (photos || "none") + "\n\nApprove: " + approve + "\nReject: " + reject + "\n\nOr open the review page: " + env.API_ORIGIN + "/admin\n");
   } catch (e) { console.log("notify failed: " + (e && e.message)); }
 
   return json({ ok: true, id: item.id }, 200, request);
 }
 const PEND_MAX = 300;
+// Words that look like an apartment number: "12B", "12b", "apt 1204", "unit 17-C"
+const UNIT_HINT = /(^|[^A-Za-z0-9])\d{1,2}[A-HJ-NPRSTa-hj-nprst]([^A-Za-z0-9]|$)|\b(apt|apartment|unit|suite|apto|apartamento|unidad)\.?\s*#?\s*(\d{3,4}|\d{1,2}\s?-?\s?[a-z])\b/i;
+async function dropPhotos(env, ids) {
+  for (const i of ids || []) { const k = String(i).replace(/[^a-z0-9-]/gi, ""); if (!k) continue; await env.DB.delete("img:" + k); await env.DB.delete("img:" + k + ":t"); }
+}
 const PLACES = ["Floors 6–16", "Floors 17–26", "Whole building", "Garage", "Amenities", "Exterior", "Lobby", "All units", "Upper floors",
   "Pool", "Sky Terrace", "Package", "Gym", "Yoga", "Trash Chute", "Driveway", "Entrance", "Street", "Corridor"];
 function cleanFloors(v, keep) {
   v = String(v || "").trim().slice(0, 40);
   if (keep !== undefined && keep !== null && v === String(keep)) return v;
   if (PLACES.includes(v)) return v;
-  if (/^Floors \d{1,2}–(\d{1,2}|P2)$/.test(v) || /^\d{1,2}(st|nd|rd|th) floor$/.test(v)) return v;
+  const place = PLACES.find(p => p.toLowerCase() === v.toLowerCase()); if (place) return place;
+  const r = /^floors? (\d{1,2})\s*(?:–|—|-|to|through)\s*(\d{1,2}|P2)$/i.exec(v);
+  if (r) return "Floors " + +r[1] + "–" + (r[2].toUpperCase() === "P2" ? "P2" : +r[2]);
+  const f = /^(\d{1,2})(?:st|nd|rd|th)? floor$/i.exec(v) || /^floor (\d{1,2})$/i.exec(v);
+  if (f && +f[1] >= 1) { const n = +f[1], t = n % 100; return n + (t >= 11 && t <= 13 ? "th" : ["th", "st", "nd", "rd"][n % 10] || "th") + " floor"; }
   return "Upper floors";
 }
 function cleanStack(v) { v = String(v || "").trim().toUpperCase().slice(0, 1); return /^[A-HJ-NPRST]$/.test(v) ? v : ""; }
@@ -483,7 +530,7 @@ async function applyAction(env, itemId, act, ctx) {
   let gone = false;
   await mutateDoc(env, "pend", pend => { gone = false; const i = pend.findIndex(x => x.id === itemId); if (i < 0) return false; pend.splice(i, 1); gone = true; }, ctx);
   if (!gone) return { ok: false, error: "That item is no longer pending." };
-  for (const i of item.img || []) { await env.DB.delete("img:" + i); await env.DB.delete("img:" + i + ":t"); }
+  await dropPhotos(env, item.img);
   if (item.kind === "incident" || item.kind === "report") {
     await mutateDoc(env, "rej", rej => { rej.unshift({ s: item.s || item.title || "", d: item.d, c: item.c || item.cat || "", gk: newsKind(item) || undefined, at: Date.now() }); if (rej.length > 500) rej.length = 500; }, ctx);
   }
@@ -496,7 +543,21 @@ async function actFromLink(url, env, request, ctx) {
     const it = (await readListDoc(env, "pend")).find(x => x.id === p.id);
     if (!it) return html(page("That item is no longer pending.", "<a href='/admin'>Open the review page</a>"));
     const approve = p.act === "approve";
-    return html(page(approve ? "Approve and publish this?" : "Reject and remove this?", "<p><strong>" + esc(it.s || it.title) + "</strong> (" + esc(it.d) + ")</p><form method=post><button>" + (approve ? "Approve and publish" : "Reject") + "</button></form><p><a href='/admin'>Or open the review page</a></p>"));
+    // A building email goes up as an outage, as planned work or as an announcement. This page is where most of them
+    // are approved (one tap from the owner's email), so it says which, and lets that be changed before publishing.
+    const kinds = approve && it.kind === "incident"
+      ? "<fieldset style='border:0;padding:0;margin:16px 0'><legend style='padding:0;font-weight:600'>Publish it as</legend>" + [["U", "Outage or problem"], ["S", "Planned work"], ["N", "Announcement"]].map(k => "<label style='display:block;padding:7px 0'><input type=radio name=t value=" + k[0] + (k[0] === (it.t || "N") ? " checked" : "") + " style='padding:0;margin:0 8px 0 0'>" + k[1] + "</label>").join("") + "</fieldset>"
+      : "";
+    const words = String(it.x || it.text || "").replace(/\s+/g, " ").trim();
+    return html(page(approve ? "Approve and publish this?" : "Reject and remove this?", "<p><strong>" + esc(it.s || it.title) + "</strong> (" + esc(it.d) + ((it.w || it.where) ? ", " + esc(it.w || it.where) : "") + ")</p>" +
+      (words ? "<p>" + esc(words.length > 320 ? words.slice(0, 318).replace(/\s+\S*$/, "") + "…" : words) + "</p>" : "") +
+      (it.flag === "unit" ? "<p><strong>Check first:</strong> the words may name an apartment. Edit it on the review page if so.</p>" : "") +
+      "<form method=post>" + kinds + "<button>" + (approve ? "Approve and publish" : "Reject") + "</button></form><p><a href='/admin'>Or open the review page</a></p>"));
+  }
+  if (p.act === "approve") {
+    let t = "";
+    try { t = String((await request.formData()).get("t") || ""); } catch (e) { t = ""; }
+    if (["U", "S", "N"].includes(t)) await mutateDoc(env, "pend", pend => { const it = pend.find(x => x.id === p.id); if (!it || it.kind !== "incident" || it.t === t) return false; it.t = t; }, ctx);
   }
   const r = await applyAction(env, p.id, p.act, ctx);
   return html(page(r.ok ? (r.status === "approved" ? "Approved and published." : "Rejected and removed.") : r.error, "<a href='/admin'>Open the review page</a>"));
@@ -531,7 +592,7 @@ async function statusLink(url, env, request, ctx) {
     else return false;
   }, ctx);
   if (!found) return html(page("That entry is no longer on the site.", "<a href='/admin'>Open the review page</a>"), 404);
-  const where = env.SITE_ORIGIN + "/#" + (found.title !== undefined ? "report-" : "entry-") + encodeURIComponent(found.id);
+  const where = env.SITE_ORIGIN + "/entry/" + encodeURIComponent(found.id);
   return html(page(p.act === "still" ? "Marked as still out." : "Marked as resolved on " + (e < String(found.d).slice(0, 10) ? found.d : e) + ".", "<a href='" + esc(where) + "'>See it on the site</a> &nbsp; <a href='/admin'>Review page</a>"));
 }
 async function publishHeldLink(url, env, request, ctx) {
@@ -655,12 +716,28 @@ async function adminAct(request, env, ctx) {
     return json(found ? { ok: true } : NOT_PUB, found ? 200 : 404);
   }
   if (b.action === "unpublish") {
+    // Its photos go with it: a photo taken off the site must not stay reachable by its old address
+    let imgs = [];
     await mutateDoc(env, "pub", pub => {
+      const it = findAnywhere(pub, b.id);
+      imgs = it && Array.isArray(it.img) ? it.img.slice() : [];
       const n = pub.incidents.length + pub.reports.length;
       pub.incidents = pub.incidents.filter(x => x.id !== b.id);
       pub.reports = pub.reports.filter(x => x.id !== b.id);
       if (pub.incidents.length + pub.reports.length === n) return false;
     }, ctx);
+    await dropPhotos(env, imgs);
+    return json({ ok: true, photos: imgs.length });
+  }
+  if (b.action === "removePhoto") {
+    // One photo off an entry (published or still waiting), and out of storage
+    const iid = String(b.img || "").replace(/[^a-z0-9-]/gi, "");
+    let found = false;
+    const take = it => { if (!iid || !it || !Array.isArray(it.img) || it.img.indexOf(iid) < 0) return false; it.img = it.img.filter(i => i !== iid); found = true; };
+    await mutateDoc(env, "pub", pub => { found = false; return take(findAnywhere(pub, b.id)); }, ctx);
+    if (!found) await mutateDoc(env, "pend", pend => { found = false; return take(pend.find(x => x.id === b.id)); }, ctx);
+    if (!found) return json({ ok: false, error: "That photo is not on that entry." });
+    await dropPhotos(env, [iid]);
     return json({ ok: true });
   }
   if (b.action === "setEnd") {
@@ -769,6 +846,38 @@ async function adminThumb(request, env) {
   await env.DB.put("img:" + iid + ":t", bytes, { metadata: { ct: m[1] } });
   return json({ ok: true });
 }
+// A copy of the record to keep somewhere else. /admin/export is everything as it stands now; ?day=2026-12-01 is
+// the copy the schedule kept that day (public record only); ?days=1 lists the days there is a copy for.
+const BACKUP_DAYS = 60;
+async function adminExport(url, request, env) {
+  if (!(await isAdmin(request, env))) return json({ ok: false, error: "Not signed in" }, 401);
+  if (url.searchParams.get("days")) {
+    const r = await env.DB.list({ prefix: "bak:" });
+    return json({ ok: true, days: r.keys.map(k => k.name.slice(4)).filter(validDate).sort().reverse() });
+  }
+  const day = url.searchParams.get("day") || "";
+  let body, name;
+  if (day) {
+    if (!validDate(day)) return json({ ok: false, error: "Use a date like 2026-12-01." }, 400);
+    body = await env.DB.get("bak:" + day);
+    if (!body) return json({ ok: false, error: "There is no copy for that day." }, 404);
+    name = "atlantic-street-record-" + day + ".json";
+  } else {
+    body = JSON.stringify({ exported: new Date().toISOString(), pub: await readDoc(env, "pub"), pend: await readListDoc(env, "pend"), held: await readListDoc(env, "held") });
+    name = "atlantic-street-record-" + todayNY() + "-full.json";
+  }
+  return new Response(body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Content-Disposition": "attachment; filename=\"" + name + "\"" } });
+}
+// Once a day the schedule keeps a copy of the public record under bak:<day>, for BACKUP_DAYS days. The record lives
+// in one database row; this is the way back from a mistaken edit or unpublish that is noticed later.
+async function backupDaily(env, ctx, today) {
+  if ((await readDoc(env, "sys")).lastBackup === today) return false;
+  const pub = await readDoc(env, "pub");
+  await env.DB.put("bak:" + today, JSON.stringify({ day: today, at: new Date().toISOString(), pub: pub }), { expirationTtl: BACKUP_DAYS * 86400 });
+  // Noted only once the copy is written, so a failed write is tried again the next hour
+  await mutateDoc(env, "sys", sys => { if (sys.lastBackup === today) return false; sys.lastBackup = today; }, ctx);
+  return true;
+}
 async function adminImport(request, env, ctx) {
   const h = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST,OPTIONS", "Access-Control-Allow-Headers": "Content-Type,X-Import-Key" };
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: h });
@@ -859,6 +968,12 @@ details.box summary{cursor:pointer;font-weight:600}
 .grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
 .gate{display:inline-block;background:#EEF2FF;color:#3730A3;border-radius:6px;padding:1px 6px}
 #thumbState{font-size:13px;color:#5D6877;margin:0}
+.thumbs figure,.photos figure{margin:0 0 8px}
+.photos{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0 0}
+.photos figure{width:150px}
+.photos img{width:150px;height:112px;object-fit:cover;border-radius:8px;display:block;margin-bottom:4px}
+.warn{color:#B91C1C;font-weight:600}
+a.dl{color:#1D4ED8;font-size:14px}
 @media (max-width:700px){.item{grid-template-columns:1fr}.grid3{grid-template-columns:1fr 1fr}main{padding:14px}}
 </style></head><body>
 <header><span>Review submissions</span><span><a href="https://atlanticstreetresidents.com/">Site</a> &nbsp; <a href="/admin/logout">Sign out</a></span></header>
@@ -884,6 +999,10 @@ details.box summary{cursor:pointer;font-weight:600}
 <div><label for="nState">Still going?</label><select id="nState"><option value="open">Yes, still going</option><option value="resolved">No, it's fixed</option><option value="">Doesn't apply</option></select></div>
 <div><label for="nE">Ended (optional)</label><input id="nE" type="date"></div></div>
 <div class="row"><button data-do="addEntry">Add to the site</button></div></details>
+<details class="box" id="bakBox"><summary>Copies of the record</summary>
+<p class="meta">A copy of the public record is kept each day for 60 days. Download one now and then to keep somewhere else: together with the photos it is everything the site shows.</p>
+<p><a class="dl" href="/admin/export">Download the record as it is now</a> <span class="meta">(includes what is waiting for review)</span></p>
+<p class="meta" id="bakDays">Daily copies: open this box to list them.</p></details>
 <h2>Active now banner</h2>
 <div class="item pub"><div><p class="meta">"Active now" on the site lists everything marked still going, plus outages from the last 3 days and building issues from the last 7 days that have no status. Per item, use the Banner setting below to force something in or out. To replace the whole list with your own wording, type it here; leave it empty to go back to automatic.</p>
 <label for="bannerText">Custom banner text (optional)</label><textarea id="bannerText" style="min-height:52px"></textarea>
@@ -897,12 +1016,18 @@ details.box summary{cursor:pointer;font-weight:600}
 var CATS={water:"Hot water & plumbing",hvac:"Heating & cooling",elev:"Elevators",win:"Windows & exterior",fire:"Fire & life safety",amen:"Amenities & systems",garage:"Garage & common areas",pm:"Preventive maintenance",clean:"Cleaning",you:"Resident tickets",other:"Other"};
 var CATS_NOTICKET={};Object.keys(CATS).forEach(function(k){if(k!=="you")CATS_NOTICKET[k]=CATS[k];});
 var WHERE=["Upper floors","Floors 6–16","Floors 17–26","Whole building","Garage","Amenities","Exterior","Lobby"];
+var PLACES=["All units","Pool","Sky Terrace","Package","Gym","Yoga","Trash Chute","Driveway","Entrance","Street","Corridor"];
 var TYPES={U:"Outage",S:"Planned work",N:"Announcement"};
 var MON=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 var D={pending:[],incidents:[],reports:[],held:[]},BY={},TODAY=new Date().toISOString().slice(0,10);
 function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
 function opt(list,sel){return Object.keys(list).map(function(k){return '<option value="'+k+'"'+(k===sel?' selected':'')+'>'+esc(list[k])+'</option>';}).join("");}
-function wopt(sel){var l=WHERE.slice();if(sel&&l.indexOf(sel)<0)l.unshift(sel);return l.map(function(w){return '<option'+(w===sel?' selected':'')+'>'+esc(w)+'</option>';}).join("");}
+function wopt(sel){var l=WHERE.slice();if(sel&&l.indexOf(sel)<0)l.unshift(sel);return l.map(function(w){return '<option'+(w===sel?' selected':'')+'>'+esc(w)+'</option>';}).join("")+'<option value="__other">Another floor or range…</option>';}
+// Choosing "Another floor or range" turns the list into a box to type in: "Floors 12–14" or "17th floor"
+function typeWhere(sel,v){var i=document.createElement("input");i.name=sel.name;if(sel.id)i.id=sel.id;i.setAttribute("aria-label","Where");i.placeholder="Floors 12–14, or 17th floor";i.value=v||"";i.defaultValue=sel.getAttribute("data-was")||"";sel.parentNode.replaceChild(i,sel);return i;}
+document.addEventListener("change",function(ev){var f=ev.target;if(f&&f.tagName==="SELECT"&&(f.name==="w"||f.id==="nW")&&f.value==="__other")typeWhere(f,"").focus();});
+function whereOk(v){v=String(v||"").trim();return WHERE.concat(PLACES).some(function(w){return w.toLowerCase()===v.toLowerCase();})||/^floors? \d{1,2}\s*(–|—|-|to|through)\s*(\d{1,2}|P2)$/i.test(v)||/^\d{1,2}(st|nd|rd|th)? floor$/i.test(v)||/^floor \d{1,2}$/i.test(v);}
+function whereBad(el,v){if(v===null||whereOk(v)||(el&&el.getAttribute("data-w")===v))return false;alert("Where: choose a place from the list, or type a range like Floors 12–14 or one floor like 17th floor.");return true;}
 function isDate(v){return /^\d{4}-\d{2}-\d{2}$/.test(String(v||""));}
 function fmtD(d){var m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(d||"");if(!m)return d||"";var s=MON[+m[2]-1]+" "+(+m[3]);return m[1]===TODAY.slice(0,4)?s:s+", "+m[1];}
 function days(a,b){return Math.round((Date.parse(b+"T12:00:00Z")-Date.parse(a+"T12:00:00Z"))/86400000);}
@@ -912,10 +1037,32 @@ function post(body){return fetch("/admin/act",{method:"POST",headers:{"Content-T
 function toast(msg){var t=document.getElementById("toast");t.textContent=msg;t.classList.add("on");clearTimeout(t._h);t._h=setTimeout(function(){t.classList.remove("on");},2800);}
 function flash(iid){var c=document.querySelector('#published .item[data-id="'+iid+'"]')||document.querySelector('.item[data-id="'+iid+'"]');if(c){c.classList.add("flash");setTimeout(function(){c.classList.remove("flash");},3000);}}
 function loadFailed(why){document.getElementById("pending").innerHTML='<p class="empty">The review page could not load ('+esc(why)+'). Reload in a minute.</p>';}
+// What has been typed into a card and not saved yet, by list, entry and field. Every action redraws the lists, and
+// so does the search box; the typing is put back afterwards.
+var EDITS={};
+function cardKey(c){var s=c.closest("#pending,#published,#openList,#held");return (s?s.id:"")+"|"+c.getAttribute("data-id");}
+function fieldWas(f){if(f.tagName!=="SELECT")return f.defaultValue;var o=Array.prototype.filter.call(f.options,function(o){return o.defaultSelected;})[0]||f.options[0];return o?o.value:"";}
+function noteEdits(){
+  Array.prototype.forEach.call(document.querySelectorAll(".item[data-id]"),function(c){
+    Array.prototype.forEach.call(c.querySelectorAll("input[name],textarea[name],select[name]"),function(f){var k=cardKey(c)+"|"+f.name;if(f.value!==fieldWas(f)&&f.value!=="__other")EDITS[k]=f.value;else delete EDITS[k];});
+  });
+}
+function putEdits(){
+  Object.keys(EDITS).forEach(function(k){
+    var p=k.split("|"),list=document.getElementById(p[0]);if(!list)return;
+    var c=Array.prototype.filter.call(list.querySelectorAll(".item[data-id]"),function(x){return x.getAttribute("data-id")===p[1];})[0];if(!c)return;
+    var f=c.querySelector('[name="'+p[2]+'"]');if(!f)return;
+    if(f.tagName==="SELECT"&&!Array.prototype.some.call(f.options,function(o){return o.value===EDITS[k];})){if(f.name==="w"){f.setAttribute("data-was",fieldWas(f));typeWhere(f,EDITS[k]);}return;}
+    f.value=EDITS[k];
+  });
+}
+// After a save, what is in the card is what is stored: nothing in it counts as unsaved any more
+function settle(el,names){if(!el)return;names.forEach(function(n){var f=el.querySelector('[name="'+n+'"]');if(!f)return;delete EDITS[cardKey(el)+"|"+n];if(f.tagName==="SELECT")Array.prototype.forEach.call(f.options,function(o){o.defaultSelected=o.selected;});else f.defaultValue=f.value;});}
 function load(){
   return fetch("/admin/list").then(function(r){if(r.status===401){location.href="/admin";return null;}return r.json().catch(function(){return {ok:false};});}).then(function(d){
     if(!d)return;
     if(!d.ok){loadFailed(d.error||"server error");return;}
+    noteEdits();
     D=d;TODAY=d.today||TODAY;BY={};
     d.incidents.concat(d.reports).forEach(function(x){BY[x.id]=x;});
     d.pending.forEach(function(x){BY["p:"+x.id]=x;});
@@ -933,6 +1080,8 @@ function load(){
     renderBannerNow(d);
     window.__pubItems=d.incidents.concat(d.reports).sort(function(a,b){return String(b.d||"").localeCompare(String(a.d||""))||String(b.at||"").localeCompare(String(a.at||""));});
     renderPublished();
+    Object.keys(EDITS).forEach(function(k){var p=k.split("|");if(!BY[p[1]]&&!BY["p:"+p[1]])delete EDITS[k];});
+    putEdits();
   }).catch(function(e){loadFailed(e&&e.message?e.message:"network error");});
 }
 function kindOf(it){
@@ -953,7 +1102,7 @@ function statusBox(it){
   return '<div class="status'+(it.status==="open"?" open":"")+'">'+line+
     '<div class="row" style="margin-top:8px"><button class="small'+(it.status==="open"?" secondary":"")+'" data-do="still">Still out</button><span class="meta" style="margin:0">or fixed on</span><input type="date" name="fixedOn" value="'+TODAY+'" max="'+TODAY+'" aria-label="Fixed on"><button class="small secondary" data-do="fixed">Mark resolved</button></div>'+
     (ups.length?'<ul class="updates">'+ups.map(function(u){return '<li>'+esc(fmtD(u.d))+': '+esc(u.text)+' <button class="link" data-do="rmUpdate" data-d="'+esc(u.d)+'" data-text="'+esc(u.text)+'">remove</button></li>';}).join("")+'</ul>':'')+
-    '<div class="row" style="margin-top:8px"><input name="upd" placeholder="Add an update, e.g. Part arrived; repair set for Friday" style="flex:1;min-width:200px"><button class="small secondary" data-do="addUpdate">Add update</button></div></div>';
+    '<div class="row" style="margin-top:8px"><input name="upd" aria-label="Add an update" placeholder="Add an update, e.g. Part arrived; repair set for Friday" style="flex:1;min-width:200px"><button class="small secondary" data-do="addUpdate">Add update</button></div></div>';
 }
 function openRow(it){
   var where=it.w||it.where||"";
@@ -973,29 +1122,31 @@ function card(it){
   var kind=(it.src==="discord"?"Discord ":"")+(it.kind==="report"?"Report":(it.kind==="incident"?(it.via===""?"Building email":"Notice"):"Ticket"));
   var who=it.kind==="report"?(it.anon?"anonymous":(it.name||"no name")):"";
   var state=it.state||"";
-  return '<div class="item" data-id="'+esc(it.id)+'" data-pending="1"><div>'+
-   '<p class="meta">'+kind+(who?" from "+esc(who):"")+' filed '+esc(String(it.at||"").slice(0,16).replace("T"," "))+(it.stack?' from the '+esc(it.stack)+' line':'')+(it.contact?' (from: '+esc(it.contact)+')':'')+(it.copies>1?' · reported by '+it.copies+' people':'')+(it.lang==="es"?' · sent in Spanish':'')+(it.note?'<br>Note from sender: '+esc(it.note):'')+(it.gate?'<br>Why it is here: <span class="gate">'+esc(it.gate)+'</span>':'')+'</p>'+
-   '<label>Title</label><input name="s" value="'+esc(it.s||it.title)+'">'+
-   '<label>Description</label><textarea name="x">'+esc(it.x||it.text)+'</textarea>'+
-   '<div class="grid3"><div><label>Category</label><select name="cat">'+opt(CATS_NOTICKET,it.kind==="incident"?(it.c||it.cat):it.cat)+'</select></div><div><label>Where</label><select name="w">'+wopt(it.w||it.where)+'</select></div><div><label>Date</label><input name="d" value="'+esc(it.d)+'"></div></div>'+
-   '<div class="grid3">'+(it.kind==="incident"?'<div><label>Type</label><select name="t">'+opt(TYPES,it.t||"N")+'</select></div>':'')+
-   ('<div><label>Still happening?</label><select name="state"><option value="open"'+(state==="open"?" selected":"")+'>Yes, still going</option><option value="resolved"'+(state==="resolved"?" selected":"")+'>No, fixed</option><option value=""'+(state===""?" selected":"")+'>Not sure / doesn\'t apply</option></select></div><div><label>Fixed on (optional)</label><input type="date" name="end" value="'+esc(it.end||"")+'"></div>')+'</div>'+
+  return '<div class="item" data-id="'+esc(it.id)+'" data-pending="1" data-w="'+esc(it.w||it.where)+'"><div>'+
+   '<p class="meta">'+kind+(who?" from "+esc(who):"")+' filed '+esc(String(it.at||"").slice(0,16).replace("T"," "))+(it.stack?' from the '+esc(it.stack)+' line':'')+(it.contact?' (from: '+esc(it.contact)+')':'')+(it.copies>1?' · reported by '+it.copies+' people':'')+(it.lang==="es"?' · sent in Spanish':'')+(it.note?'<br>Note from sender: '+esc(it.note):'')+(it.gate?'<br>Why it is here: <span class="gate">'+esc(it.gate)+'</span>':'')+(it.flag==="unit"?'<br><span class="warn">Check before approving: the words may name an apartment.</span>':'')+'</p>'+
+   '<label>Title</label><input aria-label="Title" name="s" value="'+esc(it.s||it.title)+'">'+
+   '<label>Description</label><textarea aria-label="Description" name="x">'+esc(it.x||it.text)+'</textarea>'+
+   '<div class="grid3"><div><label>Category</label><select aria-label="Category" name="cat">'+opt(CATS_NOTICKET,it.kind==="incident"?(it.c||it.cat):it.cat)+'</select></div><div><label>Where</label><select aria-label="Where" name="w">'+wopt(it.w||it.where)+'</select></div><div><label>Date</label><input aria-label="Date" name="d" value="'+esc(it.d)+'"></div></div>'+
+   '<div class="grid3">'+(it.kind==="incident"?'<div><label>Type</label><select aria-label="Type" name="t">'+opt(TYPES,it.t||"N")+'</select></div>':'')+
+   ('<div><label>Still happening?</label><select aria-label="Still happening?" name="state"><option value="open"'+(state==="open"?" selected":"")+'>Yes, still going</option><option value="resolved"'+(state==="resolved"?" selected":"")+'>No, fixed</option><option value=""'+(state===""?" selected":"")+'>Not sure / doesn\'t apply</option></select></div><div><label>Fixed on (optional)</label><input type="date" aria-label="Fixed on (optional)" name="end" value="'+esc(it.end||"")+'"></div>')+'</div>'+
    '<div class="row"><button data-do="approve">Approve and publish</button><button class="danger" data-do="reject">Reject</button></div>'+
-   '</div><div class="thumbs">'+(it.img||[]).map(function(i){return '<a href="/img/'+esc(i)+'" target="_blank"><img src="/img/'+esc(i)+'?s=t" alt="Photo"></a>';}).join("")+'</div></div>';
+   '</div><div class="thumbs">'+photos(it)+'</div></div>';
 }
+function photos(it){return (it.img||[]).map(function(i,n){return '<figure><a href="/img/'+esc(i)+'" target="_blank" rel="noopener"><img src="/img/'+esc(i)+'?s=t" alt="Photo '+(n+1)+'" loading="lazy"></a><button class="link" data-do="rmPhoto" data-img="'+esc(i)+'">Remove this photo</button></figure>';}).join("");}
 function pubCard(it){
   var rep=isRep(it);
   var cat=rep?it.cat:(it.c==="you"?it.cat:it.c);
-  return '<div class="item pub" data-id="'+esc(it.id)+'" id="pub-'+esc(it.id)+'"><div><p class="meta">'+esc(it.d)+' · '+esc(kindOf(it))+(it.name?" from "+esc(it.name):"")+(it.copies>1?" (reported by "+it.copies+" people)":"")+'</p><strong>'+esc(it.s||it.title)+'</strong>'+(it.status==="open"?'<span class="chip open">Still going</span>':'')+
+  return '<div class="item pub" data-id="'+esc(it.id)+'" id="pub-'+esc(it.id)+'" data-w="'+esc(it.w||it.where)+'"><div><p class="meta">'+esc(it.d)+' · '+esc(kindOf(it))+(it.name?" from "+esc(it.name):"")+(it.copies>1?" (reported by "+it.copies+" people)":"")+'</p><strong>'+esc(it.s||it.title)+'</strong>'+(it.status==="open"?'<span class="chip open">Still going</span>':'')+
    statusBox(it)+
-   '<label>Title</label><input name="s" value="'+esc(it.s||it.title)+'">'+
-   '<label>Description</label><textarea name="x">'+esc(it.x||it.text)+'</textarea>'+
-   '<div class="grid3"><div><label>Category</label><select name="cat">'+opt(CATS_NOTICKET,cat)+'</select></div><div><label>Where</label><select name="w">'+wopt(it.w||it.where)+'</select></div><div><label>Date</label><input name="d" value="'+esc(it.d)+'"></div></div>'+
-   (!rep&&it.c!=="you"?'<div class="grid3"><div><label>Type</label><select name="t">'+opt(TYPES,it.t||"N")+'</select></div></div>':'')+
-   '<div class="row"><label>'+(rep?"Resolved on":"Ended on")+'</label><input name="e" style="max-width:150px" value="'+esc(it.e||"")+'" placeholder="YYYY-MM-DD"><button class="secondary" data-do="setEnd">'+(rep?"Save resolved date":"Save end date")+'</button></div>'+
+   '<label>Title</label><input aria-label="Title" name="s" value="'+esc(it.s||it.title)+'">'+
+   '<label>Description</label><textarea aria-label="Description" name="x">'+esc(it.x||it.text)+'</textarea>'+
+   '<div class="grid3"><div><label>Category</label><select aria-label="Category" name="cat">'+opt(CATS_NOTICKET,cat)+'</select></div><div><label>Where</label><select aria-label="Where" name="w">'+wopt(it.w||it.where)+'</select></div><div><label>Date</label><input aria-label="Date" name="d" value="'+esc(it.d)+'"></div></div>'+
+   (!rep&&it.c!=="you"?'<div class="grid3"><div><label>Type</label><select aria-label="Type" name="t">'+opt(TYPES,it.t||"N")+'</select></div></div>':'')+
+   '<div class="row"><label>'+(rep?"Resolved on":"Ended on")+'</label><input name="e" aria-label="End date" style="max-width:150px" value="'+esc(it.e||"")+'" placeholder="YYYY-MM-DD"><button class="secondary" data-do="setEnd">'+(rep?"Save resolved date":"Save end date")+'</button></div>'+
    '<div class="row"><span class="meta" style="margin:0">Banner: '+bannerState(it)+'</span>'+
    (it.banner==="pin"?'<button class="secondary" data-do="banner" data-mode="hide">Remove from banner</button><button class="secondary" data-do="banner" data-mode="">Set automatic</button>':
-   '<label>Until (optional)</label><input name="pu" style="max-width:150px" value="" placeholder="YYYY-MM-DD"><button data-do="banner" data-mode="pin">Add to banner</button>'+(it.banner==="hide"?'<button class="secondary" data-do="banner" data-mode="">Set automatic</button>':'<button class="secondary" data-do="banner" data-mode="hide">Never show</button>'))+'</div>'+
+   '<label>Until (optional)</label><input aria-label="Until (optional)" name="pu" style="max-width:150px" value="" placeholder="YYYY-MM-DD"><button data-do="banner" data-mode="pin">Add to banner</button>'+(it.banner==="hide"?'<button class="secondary" data-do="banner" data-mode="">Set automatic</button>':'<button class="secondary" data-do="banner" data-mode="hide">Never show</button>'))+'</div>'+
+   ((it.img||[]).length?'<div class="photos">'+photos(it)+'</div>':'')+
    '<div class="row"><button data-do="save">Save changes</button><button class="danger" data-do="unpub">Unpublish</button></div></div></div>';
 }
 function bannerState(it){
@@ -1009,7 +1160,7 @@ function renderPublished(){
   document.getElementById("pubc").textContent="("+items.length+(q?" of "+(window.__pubItems||[]).length:"")+")";
   document.getElementById("published").innerHTML=items.length?items.map(pubCard).join(""):'<p class="empty">'+(q?"Nothing matches that search.":"Nothing published yet.")+'</p>';
 }
-document.getElementById("pubq").addEventListener("input",renderPublished);
+document.getElementById("pubq").addEventListener("input",function(){noteEdits();renderPublished();putEdits();});
 function renderBannerNow(d){
   function daysAgo(x){return days(String(x).slice(0,10),TODAY);}
   function isPinned(x){return x.banner==="pin"&&(!x.pinUntil||x.pinUntil>=TODAY);}
@@ -1031,12 +1182,13 @@ var ACT={
   reject:function(b,el,iid){return modPending(b,el,iid,"reject");},
   still:function(b,el,iid){return post({action:"setStatus",id:iid,status:"open"}).then(function(r){return after(r,"Marked as still out",iid);});},
   fixed:function(b,el,iid){var e=val(el,"fixedOn")||TODAY;if(!isDate(e)){alert("Pick the date it was fixed.");return;}return post({action:"setStatus",id:iid,status:"resolved",e:e}).then(function(r){return after(r,"Marked as resolved on "+fmtD(e),iid);});},
-  addUpdate:function(b,el,iid){var t=(val(el,"upd")||"").trim();if(!t){alert("Type the update first.");return;}return post({action:"addUpdate",id:iid,text:t}).then(function(r){return after(r,"Update added",iid);});},
+  addUpdate:function(b,el,iid){var t=(val(el,"upd")||"").trim();if(!t){alert("Type the update first.");return;}return post({action:"addUpdate",id:iid,text:t}).then(function(r){if(r&&r.ok){el.querySelector("[name=upd]").value="";settle(el,["upd"]);}return after(r,"Update added",iid);});},
   rmUpdate:function(b,el,iid){if(!confirm("Remove this update?"))return;return post({action:"removeUpdate",id:iid,d:b.getAttribute("data-d"),text:b.getAttribute("data-text")}).then(function(r){return after(r,"Update removed",iid);});},
-  save:function(b,el,iid){var edit={s:val(el,"s"),x:val(el,"x"),cat:val(el,"cat"),w:val(el,"w"),d:val(el,"d")};var t=val(el,"t");if(t)edit.t=t;return post({action:"editPub",id:iid,edit:edit}).then(function(r){return after(r,"Saved",iid);});},
-  unpub:function(b,el,iid){if(!confirm("Remove this from the public site?"))return;return post({action:"unpublish",id:iid}).then(function(r){return after(r,"Unpublished");});},
-  setEnd:function(b,el,iid){var e=(val(el,"e")||"").trim();if(e&&!isDate(e)){alert("Use a date like 2026-10-20, or leave it empty.");return;}return post({action:"setEnd",id:iid,e:e}).then(function(r){return after(r,e?"End date saved":"End date cleared",iid);});},
-  banner:function(b,el,iid){var mode=b.getAttribute("data-mode"),pu=el.querySelector("[name=pu]"),until=(mode==="pin"&&pu)?pu.value.trim():"";if(mode==="pin"&&until&&!isDate(until)){alert("Use a date like 2026-09-30, or leave it empty for no expiration.");return;}var msg=mode==="pin"?("Added to the banner"+(until?" until "+until:" (no expiration)")):(mode==="hide"?"Removed from the banner":"Set to automatic");return post({action:"editPub",id:iid,edit:{banner:mode,pinUntil:until}}).then(function(r){return after(r,msg,iid).then(function(){var pl=document.getElementById("pinnedLine");if(pl){pl.classList.add("pinned-flash");setTimeout(function(){pl.classList.remove("pinned-flash");},3000);}});});},
+  save:function(b,el,iid){var edit={s:val(el,"s"),x:val(el,"x"),cat:val(el,"cat"),w:val(el,"w"),d:val(el,"d")};if(whereBad(el,edit.w))return;var t=val(el,"t");if(t)edit.t=t;return post({action:"editPub",id:iid,edit:edit}).then(function(r){if(r&&r.ok)settle(el,["s","x","cat","w","d","t"]);return after(r,"Saved",iid);});},
+  unpub:function(b,el,iid){var n=el.querySelectorAll(".photos img").length;if(!confirm("Remove this from the public site?"+(n?" Its "+(n===1?"photo is":n+" photos are")+" deleted for good as well.":"")))return;return post({action:"unpublish",id:iid}).then(function(r){return after(r,"Unpublished");});},
+  rmPhoto:function(b,el,iid){if(!confirm("Remove this photo for good? It comes off the site and out of storage."))return;return post({action:"removePhoto",id:iid,img:b.getAttribute("data-img")}).then(function(r){return after(r,"Photo removed",iid);});},
+  setEnd:function(b,el,iid){var e=(val(el,"e")||"").trim();if(e&&!isDate(e)){alert("Use a date like 2026-10-20, or leave it empty.");return;}return post({action:"setEnd",id:iid,e:e}).then(function(r){if(r&&r.ok)settle(el,["e"]);return after(r,e?"End date saved":"End date cleared",iid);});},
+  banner:function(b,el,iid){var mode=b.getAttribute("data-mode"),pu=el.querySelector("[name=pu]"),until=(mode==="pin"&&pu)?pu.value.trim():"";if(mode==="pin"&&until&&!isDate(until)){alert("Use a date like 2026-09-30, or leave it empty for no expiration.");return;}var msg=mode==="pin"?("Added to the banner"+(until?" until "+until:" (no expiration)")):(mode==="hide"?"Removed from the banner":"Set to automatic");return post({action:"editPub",id:iid,edit:{banner:mode,pinUntil:until}}).then(function(r){if(r&&r.ok&&pu){pu.value="";settle(el,["pu"]);}return after(r,msg,iid).then(function(){var pl=document.getElementById("pinnedLine");if(pl){pl.classList.add("pinned-flash");setTimeout(function(){pl.classList.remove("pinned-flash");},3000);}});});},
   saveBanner:function(){var t=document.getElementById("bannerText").value;return post({action:"setBanner",text:t}).then(function(r){return after(r,r&&r.banner?"Custom banner saved":"Banner set to automatic");});},
   postHeld:function(b,el,iid){if(!confirm("Post this building email on the site?"))return;return post({action:"publishHeld",id:iid}).then(function(r){return after(r,"Posted. Edit it below if needed.");});},
   dropHeld:function(b,el,iid){return post({action:"dropHeld",id:iid}).then(function(r){return after(r,"Removed from the list");});},
@@ -1044,12 +1196,14 @@ var ACT={
     var k=document.getElementById("nKind").value,s=document.getElementById("nS").value.trim(),dd=document.getElementById("nD").value,e=document.getElementById("nE").value;
     if(!s||!isDate(dd)){alert("Add a title and the start date.");return;}
     if(e&&e<dd){alert("The end date is before the start date.");return;}
+    if(whereBad(null,document.getElementById("nW").value))return;
     var entry={kind:k==="report"?"report":"incident",t:k==="report"?"":k,s:s,x:document.getElementById("nX").value,cat:document.getElementById("nCat").value,w:document.getElementById("nW").value,d:dd,e:e,status:document.getElementById("nState").value};
     return post({action:"addEntry",entry:entry}).then(function(r){if(r&&r.ok){document.getElementById("nS").value="";document.getElementById("nX").value="";document.getElementById("nE").value="";}return after(r,"Added to the site",r&&r.id);});
   }
 };
 function modPending(b,el,iid,action){
   var edit={s:val(el,"s"),x:val(el,"x"),cat:val(el,"cat"),w:val(el,"w"),d:val(el,"d")};
+  if(action==="approve"&&whereBad(el,edit.w))return;
   var t=val(el,"t");if(t)edit.t=t;
   var st=val(el,"state");if(st!==null)edit.state=st;
   var en=val(el,"end");if(en!==null)edit.e=en;
@@ -1062,6 +1216,13 @@ document.addEventListener("click",function(ev){
   var el=b.closest("[data-id]"),iid=el?el.getAttribute("data-id"):"";
   b.disabled=true;
   Promise.resolve(f(b,el,iid)).then(function(){b.disabled=false;},function(){b.disabled=false;alert("That didn't work. Check your connection and try again.");});
+});
+document.getElementById("bakBox").addEventListener("toggle",function(){
+  var box=this,out=document.getElementById("bakDays");if(!box.open||box._got)return;box._got=true;
+  fetch("/admin/export?days=1").then(function(r){return r.json();}).then(function(d){
+    if(!d||!d.ok){out.textContent="The list of daily copies could not be read.";box._got=false;return;}
+    out.innerHTML=d.days.length?"Daily copies (the public record at the start of that day): "+d.days.map(function(x){return '<a class="dl" href="/admin/export?day='+esc(x)+'">'+esc(fmtD(x))+'</a>';}).join(" · "):"No daily copy yet. The first is made within a day of this version going live.";
+  }).catch(function(){out.textContent="The list of daily copies could not be read.";box._got=false;});
 });
 document.getElementById("nCat").innerHTML=opt(CATS_NOTICKET,"elev");
 document.getElementById("nW").innerHTML=wopt("Whole building");
@@ -1494,7 +1655,7 @@ const G_RESTORED_SUBJ = /\b(restored|resumed|resolved|back (in service|on ?line|
 const G_RESTORED_BODY = /\b(has|have) (now )?been (fully )?(restored|resolved|repaired|completed)\b|\bis now (fully )?restored\b|\bfully restored\b|\bis back in service\b|\brepairs? (are|is|have been) complete/i;
 const G_NOT_YET = /\b(to be|will be|should be|expected to be|anticipate[sd]?( (it|service|water) (will )?(being|be))?|until|once|before it is)\s+(fully\s+)?(restored|resumed|completed?|back)\b|\brestored soon\b|\bwaiting for\b/i;
 const G_UPDATE_SUBJ = /\b(update|eta|extended|still)\b/i;
-const G_OUTAGE = /\b(interruption|outage|shut-? ?off|shut off|turned off|out of service|leak|discolou?r\w*|no (hot |cold )?water|not working|malfunction\w*|failure|failed|broken|challenges with|waiting for the hot water|pause[d]? (hot )?water|unexpected|emergency|false alarm|alarm activation)\b/i;
+const G_OUTAGE = /\b(interruption|outage|shut-? ?off|shut off|turned off|out of service|leak|discolou?r\w*|no (hot |cold )?water|not working|malfunction\w*|failure|failed|broken|challenges with|waiting for the hot water|pause[d]? (hot )?water|unexpected|emergency|false alarms?|alarm activations?|alarm alerts?|repeated (fire )?alarms?|alarms? (kept|keeps?) (sounding|going off)|tampered with)\b/i;
 const G_SCHEDULED = /\b(schedul\w*|planned|test(ing)?\b|inspections?|preventa?tive maintenance|proactive|repair (work|project)|work will be taking place|will be (temporarily )?(shut|turned|closed|off|unavailable|interrupted|conduct\w*|perform\w*|tak\w*)|tomorrow|beginning (on )?(mon|tues|wednes|thurs|fri|satur|sun)day)\b/i;
 const G_CURRENT = /\b(currently|right now|this morning|earlier today|due to (a|an) (leak|issue|emergency)|have had to|has been temporarily shut off|is temporarily shut off|unfortunately|unexpected|emergency)\b/i;
 const G_INFO = /\b(cooling towers?|seasonal|heating season|winter weather|weather advisory|advisory|activated|activation of|garage doors|gate arms|infrastructure|improvement project)\b/i;
@@ -1516,15 +1677,20 @@ function stripBoilerplate(t) {
 function cleanSubject(s) { return String(s || "Building notice").replace(/^\s*((fwd?|re|fw)\s*:\s*)+/i, "").replace(/\s+/g, " ").trim(); }
 function cleanTitle(s) {
   s = String(s || "Building notice").replace(/^\s*((fwd?|re|fw)\s*:\s*)+/i, "").replace(/^\s*subject\s*:\s*/i, "").replace(/^\s*atlantic\s+station\s*(?::|-|–|—)\s*/i, "").replace(/\s+/g, " ").trim();
-  const letters = s.replace(/[^A-Za-z]/g, ""), upper = s.replace(/[^A-Z]/g, "");
-  if (letters.length >= 6 && upper.length / letters.length > 0.7) {
-    let x = s.toLowerCase();
+  const shouted = v => { const letters = v.replace(/[^A-Za-z]/g, ""), upper = v.replace(/[^A-Z]/g, ""); return letters.length >= 6 && upper.length / letters.length > 0.7; };
+  const calm = v => {
+    let x = v.toLowerCase();
     x = x.replace(/\b(hvac|ev|rxo|otis|pm|am|ph|g[1-5])\b/g, m => m.toUpperCase());
     x = x.replace(/\b(january|february|march|april|june|july|august|september|october|november|december|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan|feb|apr|jun|jul|aug|sept?|oct|nov|dec)\b/g, m => m.charAt(0).toUpperCase() + m.slice(1));
     x = x.replace(/\bmay(?=\s*\d)/g, "May").replace(/\batlantic station\b/g, "Atlantic Station").replace(/\bstamford\b/g, "Stamford").replace(/\bfloors?(?=\s*\d)/g, m => m.charAt(0).toUpperCase() + m.slice(1));
-    s = x.charAt(0).toUpperCase() + x.slice(1);
-  }
-  s = s.replace(/(\d)\s*-\s*(\d)/g, "$1–$2").replace(/\s+-\s+/g, " – ").replace(/\s*!+$/, "").replace(/\s*\.\s*(to be restored soon)$/i, ": $1");
+    return x.charAt(0).toUpperCase() + x.slice(1);
+  };
+  if (shouted(s)) s = calm(s);
+  s = s.replace(/(\d)\s*-\s*(\d)/g, "$1–$2").replace(/\s+-\s+/g, " – ").replace(/\s*!+$/, "");
+  // Capitals in only the first half ("SMELL OF SMOKE ON 17TH FLOOR – Immediately cease smoking") are calmed there
+  if (s.indexOf(" – ") > 0) { const k = s.indexOf(" – "), a = s.slice(0, k); if (shouted(a)) s = calm(a) + s.slice(k); }
+  // Two sentences in one subject: the second starts with a capital too, except the building's usual tail
+  s = s.replace(/\s*\.\s*(to be restored (?:soon|shortly|momentarily))$/i, (m, a) => ": " + a.toLowerCase()).replace(/([a-z]{3,}[.!?] +)([a-z])/g, (m, a, b) => a + b.toUpperCase());
   const lead = s.replace(/^(reminder|important( notice)?|attention|notice)\s*[:\-–—]\s*/i, "");
   if (lead.length >= 8) s = lead;
   const tail = s.replace(/[\s,;:!.\-–—]*(please (review|read|note|see below)|important)[!.]*$/i, "");
@@ -1590,7 +1756,15 @@ const G_MONTHS = ["january","february","march","april","may","june","july","augu
 function eventDates(subject, text, sentAt) {
   const base = new Date(todayNY(sentAt ? new Date(sentAt) : new Date()) + "T12:00:00Z"), year = base.getUTCFullYear();
   const iso = d => d.toISOString().slice(0, 10);
-  const mk = (mo, da) => { let d = new Date(Date.UTC(year, mo, da, 12)); if (d < new Date(base.getTime() - 60 * 86400000)) d = new Date(Date.UTC(year + 1, mo, da, 12)); return d; };
+  // A date with no year is the one nearest the day the notice was sent: "January 5" in a December notice is next
+  // January, and "December 30" in a January notice is the one just past (not eleven months ahead)
+  const mk = (mo, da, yr) => {
+    if (yr) return new Date(Date.UTC(yr, mo, da, 12));
+    let d = new Date(Date.UTC(year, mo, da, 12));
+    if (d < new Date(base.getTime() - 60 * 86400000)) d = new Date(Date.UTC(year + 1, mo, da, 12));
+    else if (d > new Date(base.getTime() + 305 * 86400000)) d = new Date(Date.UTC(year - 1, mo, da, 12));
+    return d;
+  };
   const h = cleanTitle(subject) + " " + stripBoilerplate(text).slice(0, 1500);
   const found = [], windows = [];
   const mon = "(" + G_MONTHS.join("|") + "|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)";
@@ -1606,7 +1780,10 @@ function eventDates(subject, text, sentAt) {
     windows.push({ d: iso(a), e: iso(b < a ? a : b), at: m.index, end: m.index + m[0].length });
   }
   const reNum = /\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/g;
-  while ((m = reNum.exec(h))) { const mo = +m[1] - 1, da = +m[2]; if (mo >= 0 && mo < 12 && da >= 1 && da <= 31) found.push(mk(mo, da)); }
+  while ((m = reNum.exec(h))) {
+    const mo = +m[1] - 1, da = +m[2], yr = m[3] ? (m[3].length === 2 ? 2000 + +m[3] : m[3].length === 4 ? +m[3] : 0) : 0;
+    if (mo >= 0 && mo < 12 && da >= 1 && da <= 31) found.push(mk(mo, da, yr >= year - 1 && yr <= year + 1 ? yr : 0));
+  }
   const wd = /\b(this |next )?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i.exec(h);
   if (!found.length && wd) { const want = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"].indexOf(wd[2].toLowerCase()); let k = (want - base.getUTCDay() + 7) % 7; if (wd[1] && /next/i.test(wd[1])) k += 7; found.push(new Date(base.getTime() + k * 86400000)); }
   if (/\btomorrow\b/i.test(h)) found.push(new Date(base.getTime() + 86400000));
@@ -1679,7 +1856,9 @@ async function runSchedule(env, ctx, withMail) {
     }
     return changed ? undefined : false;
   }, ctx);
-  if (!withMail || hourNY() < 9) return;
+  if (!withMail) return;
+  try { await backupDaily(env, ctx, today); } catch (e) { console.log("daily copy failed: " + (e && e.message)); }
+  if (hourNY() < 9) return;
   let go = false;
   await mutateDoc(env, "sys", sys => { go = false; if (sys.lastCheckin === today) return false; sys.lastCheckin = today; go = true; }, ctx);
   if (!go) return;
@@ -1726,7 +1905,7 @@ async function feedIcs(env) {
     const title = (open ? "Still out: " : typeWordEn(x) + ": ") + feedTitle(x);
     const desc = [x.w || x.where || "", String(x.x || x.text || "").slice(0, 400), open ? "Still going as of " + today + "." : (x.dur ? "Duration: " + x.dur + "." : "")].filter(Boolean).join("\n");
     lines.push("BEGIN:VEVENT", "UID:" + x.id + "@atlanticstreetresidents.com", "DTSTAMP:" + stamp, "DTSTART;VALUE=DATE:" + x.d.replace(/-/g, ""), "DTEND;VALUE=DATE:" + addDays(end, 1).replace(/-/g, ""),
-      icsFold("SUMMARY:" + icsEsc(title)), icsFold("DESCRIPTION:" + icsEsc(desc)), "URL:" + env.SITE_ORIGIN + "/#" + (x.title !== undefined ? "report-" : "entry-") + encodeURIComponent(x.id), "TRANSP:TRANSPARENT", "END:VEVENT");
+      icsFold("SUMMARY:" + icsEsc(title)), icsFold("DESCRIPTION:" + icsEsc(desc)), "URL:" + env.SITE_ORIGIN + "/entry/" + encodeURIComponent(x.id), "TRANSP:TRANSPARENT", "END:VEVENT");
   }
   lines.push("END:VCALENDAR");
   return new Response(lines.join("\r\n") + "\r\n", { headers: { "Content-Type": "text/calendar; charset=utf-8", "Cache-Control": "public, max-age=900", "Access-Control-Allow-Origin": "*", "Content-Disposition": "inline; filename=\"atlantic-street.ics\"" } });
@@ -1956,7 +2135,7 @@ async function sendAlerts(env, ctx) {
     if (x) for (const s of subs.slice(from, to)) {
       try {
         const title = feedTitle(x), where = x.w || x.where || "", stop = await link(env, "/alerts/stop", { p: "unsub", h: s.h }, 3650);
-        const url = env.SITE_ORIGIN + "/#entry-" + encodeURIComponent(x.id);
+        const url = env.SITE_ORIGIN + "/entry/" + encodeURIComponent(x.id) + (s.lang === "es" ? "?lang=es" : "");
         const text = job.k === "fixed"
           ? title + "\n" + aw(s.lang, "fixedL", { date: String(x.e || "").replace(/^~/, "") || todayNY(), dur: x.dur ? " (" + x.dur + ")" : "" }) + "\n\n" + url + "\n\n" + aw(s.lang, "foot", { link: stop })
           : title + "\n" + [where, String(x.d).slice(0, 10)].filter(Boolean).join(" · ") + "\n\n" + String(x.x || "").slice(0, 600) + "\n\n" + url + "\n\n" + aw(s.lang, "foot", { link: stop });
@@ -1996,7 +2175,11 @@ async function sitePages(request, env, ctx) {
       else if (path === "/archive/") res = await archivePage(env, ctx, url);
       else if (path === "/water-interruptions/") res = await waterPage(env, ctx, url);
       else if (path === "/sitemap.xml") res = await siteMap(env, ctx);
-      if (res) { notePages(env, ctx); return res; }
+      if (res) {
+        notePages(env, ctx);
+        try { res.headers.set("X-Content-Type-Options", "nosniff"); res.headers.set("X-Frame-Options", "SAMEORIGIN"); res.headers.set("Referrer-Policy", "strict-origin-when-cross-origin"); } catch (e) { /* sent as it is */ }
+        return res;
+      }
     } catch (e) { console.log("site page failed, passing through: " + (e && e.message)); }
   }
   return fetch(request);
@@ -2161,7 +2344,12 @@ function cleanTitle(s){
   s=String(s||"").replace(/^\s*((fwd?|re|fw)\s*:\s*)+/i,"").replace(/^\s*subject\s*:\s*/i,"").replace(/^\s*atlantic\s+station\s*(?::|-|–|—)\s*/i,"").replace(/\s+/g," ").trim();
   var letters=s.replace(/[^A-Za-z]/g,""),upper=s.replace(/[^A-Z]/g,"");
   if(letters.length>=6&&upper.length/letters.length>0.7)s=sentenceCase(s);
-  s=s.replace(/(\d)\s*-\s*(\d)/g,"$1–$2").replace(/\s+-\s+/g," – ").replace(/\s*!+$/,"").replace(/\s*\.\s*(to be restored soon)$/i,": $1");
+  s=s.replace(/(\d)\s*-\s*(\d)/g,"$1–$2").replace(/\s+-\s+/g," – ").replace(/\s*!+$/,"");
+  // Capitals in only the first half ("SMELL OF SMOKE ON 17TH FLOOR – Immediately cease smoking") are calmed there
+  var k=s.indexOf(" – ");
+  if(k>0){var a=s.slice(0,k),al=a.replace(/[^A-Za-z]/g,""),au=a.replace(/[^A-Z]/g,"");if(al.length>=6&&au.length/al.length>0.7)s=sentenceCase(a)+s.slice(k);}
+  // Two sentences in one subject: the second starts with a capital too, except the building's usual tail
+  s=s.replace(/\s*\.\s*(to be restored (?:soon|shortly|momentarily))$/i,function(m,a){return ": "+a.toLowerCase();}).replace(/([a-z]{3,}[.!?] +)([a-z])/g,function(m,a,b){return a+b.toUpperCase();});
   return s||"Building notice";
 }
 function cleanText(x){
@@ -2468,7 +2656,7 @@ const LD_ORG = { "@type": "Organization", name: "Residents of 355 Atlantic Stree
 function ldSite(site) { return { "@type": "WebSite", name: "355 Atlantic Street: the residents' maintenance record", url: site + "/" }; }
 const ENTRY_CSS = ":root{--bg:#F4F6F8;--paper:#FFFFFF;--ink:#1B2430;--muted:#5D6877;--line:#D8DDE3;--line-strong:#AEB7C2;--zebra:#F8FAFB;--hover:#EEF3F8;--harbor:#16202B;--harbor-ink:#E9EEF3;--harbor-muted:#A9B8C8;--chip:#E6EAEE;--chip-on:#1B2430;--chip-on-ink:#F4F6F8;--focus:#2B6CB0;--c-water:#2B6CB0;--c-hvac:#DD6B20;--c-elev:#6B46C1;--c-win:#2C7A7B;--c-fire:#C53030;--c-amen:#B7791F;--c-garage:#5B6779;--c-pm:#38A169;--c-clean:#0E9488;--c-you:#D53F8C;--c-other:#7C8B9A;--t-water:#1E4E80;--t-hvac:#93410F;--t-elev:#52309A;--t-win:#1B5657;--t-fire:#9B1F1F;--t-amen:#734A0C;--t-garage:#3F4957;--t-pm:#1F5F3A;--t-clean:#0A5A52;--t-you:#9C1F60;--t-other:#4F5B68;--amber:#C98A1B;--amber-ink:#8A5A0B;--ok:#2F855A;--mark:#FFF1B8;--bad:#B91C1C;}@media (prefers-color-scheme: dark){:root{--bg:#0F151C;--paper:#171F29;--ink:#E6EAEF;--muted:#A3AEBC;--line:#2A333E;--line-strong:#465262;--zebra:#1A222D;--hover:#232E3B;--harbor:#0B1118;--harbor-ink:#E9EEF3;--harbor-muted:#A0B0C2;--chip:#232D38;--chip-on:#E6EAEF;--chip-on-ink:#0F151C;--focus:#6FA6E8;--c-water:#4F8FD6;--c-hvac:#EE8A3F;--c-elev:#8F74E3;--c-win:#3FA79B;--c-fire:#E25C5C;--c-amen:#D4A040;--c-garage:#8A97A9;--c-pm:#4CBF7E;--c-clean:#2FB8AA;--c-you:#E86AA6;--c-other:#8C9BAA;--t-water:#9CC4F2;--t-hvac:#F6B27F;--t-elev:#C2B1F5;--t-win:#86D3C9;--t-fire:#F5A3A3;--t-amen:#EBC883;--t-garage:#BCC6D2;--t-pm:#94DDB3;--t-clean:#7FDACF;--t-you:#F4A9CB;--t-other:#BCC6D0;--amber:#E0A23A;--amber-ink:#E9B65E;--ok:#4CBF7E;--mark:#5A4A12;--bad:#F07A7A;}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:\"IBM Plex Sans\",system-ui,-apple-system,\"Segoe UI\",Helvetica,Arial,sans-serif;font-size:16px;line-height:1.55;font-variant-numeric:tabular-nums}a{color:inherit}h1{font-family:\"Fraunces\",\"Iowan Old Style\",Georgia,serif;font-weight:500;letter-spacing:-0.01em;font-size:36px;line-height:1.12;margin:0 0 14px}.wrap{max-width:760px;margin:0 auto;padding:0 24px}@media (max-width:600px){.wrap{padding:0 16px}h1{font-size:28px}}.skip{position:absolute;left:12px;top:-60px;z-index:5;background:var(--paper);color:var(--ink);padding:10px 14px;border-radius:8px;font-weight:600;text-decoration:none}.skip:focus{top:10px}:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.nav{background:var(--harbor);color:var(--harbor-ink)}.nav .wrap{display:flex;align-items:center;gap:12px;height:56px}.brand{font-family:\"Fraunces\",Georgia,serif;font-size:18px;text-decoration:none;white-space:nowrap}.navr{margin-left:auto;display:flex;align-items:center;gap:14px}.lang{border:1px solid rgba(255,255,255,.25);border-radius:8px;padding:7px 10px;font-size:14px;line-height:1.2;text-decoration:none;white-space:nowrap}.back{color:var(--harbor-muted);text-decoration:none;font-size:15px;white-space:nowrap;padding:10px 0}@media (max-width:480px){.brand{font-size:16px}.navr{gap:10px}.back{font-size:14px}}@media (max-width:420px){.nav .wrap{padding:0 12px;gap:8px}.brand{font-size:15px}.lang{padding:7px 8px;font-size:13px}}@media (max-width:400px){.back{display:none}}main.wrap{padding-top:32px;padding-bottom:48px}.kicker{font-size:14px;color:var(--muted);margin:0 0 8px}.meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;color:var(--muted);font-size:15px;margin:0 0 18px}.pill{display:inline-block;padding:2px 9px;border-radius:12px;font-size:14px;line-height:1.4;color:var(--pt);background:color-mix(in srgb,var(--pc) 13%,transparent);border:1px solid color-mix(in srgb,var(--pc) 28%,transparent)}.pill.tk{background:transparent;border-style:dashed}.typ{color:var(--ink)}.typ.u{font-weight:600;color:var(--t-fire)}.typ.r{font-weight:600;color:var(--t-you)}.st{display:inline-block;font-size:13px;font-weight:600;padding:1px 8px;border-radius:10px;background:color-mix(in srgb,var(--amber) 18%,transparent);color:var(--amber-ink);border:1px solid color-mix(in srgb,var(--amber) 40%,transparent)}.desc{font-size:17px;margin:0 0 16px;white-space:pre-line;overflow-wrap:anywhere}.updates{margin:0 0 18px;padding-left:20px}.updates li{margin:0 0 4px}.photos{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 8px}.photos img{width:230px;max-width:100%;height:auto;aspect-ratio:4/3;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}.actions{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0}.btn{display:inline-flex;align-items:center;background:var(--ink);color:var(--bg);text-decoration:none;font-weight:600;font-size:15px;padding:11px 18px;border-radius:8px;min-height:44px}.btn.secondary{background:transparent;color:var(--ink);border:1px solid var(--line-strong)}.callout{border-left:3px solid var(--amber);padding:10px 16px;background:var(--paper);border-radius:0 10px 10px 0;margin:24px 0;color:var(--muted);font-size:15px}.callout p{margin:0}.pn{display:flex;justify-content:space-between;gap:20px;border-top:1px solid var(--line);padding-top:16px;font-size:15px}.pn a,.pn span{flex:1}.pn a:last-child{text-align:right}footer{border-top:1px solid var(--line);padding:24px 0 48px;color:var(--muted);font-size:15px}footer p{margin:0 0 10px}.flinks{display:flex;flex-wrap:wrap;gap:2px 20px;margin:0 0 14px}.flinks a{display:inline-flex;align-items:center;min-height:36px;font-weight:600;color:var(--ink);text-underline-offset:3px}.rec{color:var(--muted);font-size:14px;margin:0 0 4px}.rel{margin:-8px 0 0}";
 // What the archive and the water report add to that
-const LIST_CSS = ".lead{font-size:17px;margin:0 0 10px;max-width:68ch}.note{color:var(--muted);font-size:15px;margin:0 0 6px;max-width:68ch}h2{font-family:\"Fraunces\",\"Iowan Old Style\",Georgia,serif;font-weight:500;font-size:26px;line-height:1.2;margin:38px 0 6px;scroll-margin-top:12px}h2 small{font-family:\"IBM Plex Sans\",system-ui,sans-serif;font-size:14px;font-weight:400;color:var(--muted);margin-left:8px;white-space:nowrap}h3{font-size:17px;font-weight:600;margin:0;line-height:1.35}h3 a,.list a{text-underline-offset:3px;text-decoration-color:var(--line-strong);overflow-wrap:anywhere}.years{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 0;padding:0;list-style:none}.years a{display:inline-flex;align-items:center;min-height:40px;padding:6px 14px;border:1px solid var(--line-strong);border-radius:8px;text-decoration:none;font-weight:600;font-size:15px;background:var(--paper)}.list{list-style:none;margin:8px 0 0;padding:0;border-top:1px solid var(--line)}.list li{display:grid;grid-template-columns:76px 1fr;gap:2px 14px;padding:9px 0;border-bottom:1px solid var(--line)}.list time{color:var(--muted);font-size:15px;white-space:nowrap}.list a{font-weight:600}.list .m{grid-column:2;color:var(--muted);font-size:14px}@media (max-width:480px){.list li{grid-template-columns:1fr}.list .m{grid-column:1}}.recs{list-style:none;margin:10px 0 0;padding:0;border-top:1px solid var(--line)}.recs li{padding:14px 0;border-bottom:1px solid var(--line)}.recs p{margin:0}.recs .when{color:var(--muted);font-size:14.5px;margin:0 0 2px}.recs .when .st{margin-left:6px}.recs .x{margin:4px 0 0;overflow-wrap:anywhere}.recs .src{color:var(--muted);font-size:14px;margin:4px 0 0}.sum{background:var(--paper);border:1px solid var(--line);border-left:4px solid var(--focus);border-radius:0 10px 10px 0;padding:14px 18px;margin:18px 0 8px}.sum p{margin:0 0 8px}.sum p:last-child{margin:0}.sum .asof{font-size:14px;color:var(--muted);font-weight:600}table.yr{border-collapse:collapse;margin:10px 0 0;width:100%;max-width:580px;font-size:15px}table.yr th,table.yr td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:right}table.yr th:first-child,table.yr td:first-child{text-align:left}table.yr thead th{font-weight:600;color:var(--muted);font-size:14px;vertical-align:bottom}table.yr tfoot th,table.yr tfoot td{font-weight:600;border-bottom:0}.how{margin:8px 0 0;padding-left:20px}.how li{margin:0 0 8px;max-width:70ch}.cite{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:10px 0 8px;font-size:15px;overflow-wrap:anywhere}";
+const LIST_CSS = ".lead{font-size:17px;margin:0 0 10px;max-width:68ch}.note{color:var(--muted);font-size:15px;margin:0 0 6px;max-width:68ch}h2{font-family:\"Fraunces\",\"Iowan Old Style\",Georgia,serif;font-weight:500;font-size:26px;line-height:1.2;margin:38px 0 6px;scroll-margin-top:12px}h2 small{font-family:\"IBM Plex Sans\",system-ui,sans-serif;font-size:14px;font-weight:400;color:var(--muted);margin-left:8px;white-space:nowrap}h3{font-size:17px;font-weight:600;margin:0;line-height:1.35}h3 a,.list a{text-underline-offset:3px;text-decoration-color:var(--line-strong);overflow-wrap:anywhere}.years{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 0;padding:0;list-style:none}.years a{display:inline-flex;align-items:center;min-height:40px;padding:6px 14px;border:1px solid var(--line-strong);border-radius:8px;text-decoration:none;font-weight:600;font-size:15px;background:var(--paper)}.list{list-style:none;margin:8px 0 0;padding:0;border-top:1px solid var(--line)}.list li{display:grid;grid-template-columns:76px 1fr;gap:2px 14px;padding:9px 0;border-bottom:1px solid var(--line)}.list time{color:var(--muted);font-size:15px;white-space:nowrap}.list a{font-weight:600}.list .m{grid-column:2;color:var(--muted);font-size:14px}@media (max-width:480px){.list li{grid-template-columns:1fr}.list .m{grid-column:1}}.recs{list-style:none;margin:10px 0 0;padding:0;border-top:1px solid var(--line)}.recs li{padding:14px 0;border-bottom:1px solid var(--line)}.recs p{margin:0}.recs .when{color:var(--muted);font-size:14.5px;margin:0 0 2px}.recs .when .st{margin-left:6px}.recs .x{margin:4px 0 0;overflow-wrap:anywhere}.recs .src{color:var(--muted);font-size:14px;margin:4px 0 0}.sum{background:var(--paper);border:1px solid var(--line);border-left:4px solid var(--focus);border-radius:0 10px 10px 0;padding:14px 18px;margin:18px 0 8px}.sum p{margin:0 0 8px}.sum p:last-child{margin:0}.sum .asof{font-size:14px;color:var(--muted);font-weight:600}table.yr{border-collapse:collapse;margin:10px 0 0;width:100%;max-width:580px;font-size:15px}table.yr th,table.yr td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:right;overflow-wrap:anywhere;hyphens:auto}@media (max-width:480px){table.yr{table-layout:fixed;font-size:14px}table.yr th,table.yr td{padding:7px 5px}table.yr th:first-child,table.yr td:first-child{width:54px}table.yr thead th{font-size:12.5px;line-height:1.3}}table.yr th:first-child,table.yr td:first-child{text-align:left}table.yr thead th{font-weight:600;color:var(--muted);font-size:14px;vertical-align:bottom}table.yr tfoot th,table.yr tfoot td{font-weight:600;border-bottom:0}.how{margin:8px 0 0;padding-left:20px}.how li{margin:0 0 8px;max-width:70ch}.cite{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:10px 0 8px;font-size:15px;overflow-wrap:anywhere}";
 
 // The frame these pages share: the head, the dark bar with the language switch, and a footer that links to the log,
 // the archive and the water report
@@ -2704,31 +2892,68 @@ function collectParts(headers, body) {
     }
     return parts;
   }
-  return [{ ct: ct, body: decodeBody(body, headers["content-transfer-encoding"] || "") }];
+  return [{ ct: ct, body: decodeBody(body, headers["content-transfer-encoding"] || "", charsetOf(ct)) }];
 }
-function decodeBody(b, enc) {
+function charsetOf(ct) { const m = /charset\s*=\s*"?([^";\s]+)/i.exec(ct || ""); return m ? m[1].toLowerCase() : ""; }
+// Bytes to text in the character set the email names. Building notices come through mail systems that still send
+// Windows-1252 ("–" as one byte), which read as UTF-8 turns every dash and curly quote into "�". Text that is not
+// valid UTF-8 is read as Windows-1252 whatever the email says, because that is what it then almost always is.
+const CP1252 = "\u20AC\u0081\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\u008D\u017D\u008F\u0090\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\u009D\u017E\u0178";
+function latin1(bytes) { let s = ""; for (let i = 0; i < bytes.length; i++) { const b = bytes[i]; s += b >= 0x80 && b <= 0x9F ? CP1252[b - 0x80] : String.fromCharCode(b); } return s; }
+function bytesToText(bytes, cs) {
+  cs = String(cs || "").toLowerCase();
+  const western = !cs || /^(utf-?8|windows-1252|cp-?1252|iso-?8859-1|iso-?8859-15|latin-?1|us-ascii|ascii)$/.test(cs);
+  if (!western) { try { return new TextDecoder(cs).decode(bytes); } catch (e) { /* a character set this runtime does not know: read it as below */ } }
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch (e) { return latin1(bytes); }
+}
+function decodeBody(b, enc, cs) {
   enc = enc.toLowerCase();
-  if (enc.indexOf("quoted-printable") >= 0) return qp(b);
-  if (enc.indexOf("base64") >= 0) { try { return new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\s+/g, "")), c => c.charCodeAt(0))); } catch (e) { return b; } }
+  if (enc.indexOf("quoted-printable") >= 0) return qp(b, cs);
+  if (enc.indexOf("base64") >= 0) { try { return bytesToText(Uint8Array.from(atob(b.replace(/\s+/g, "")), c => c.charCodeAt(0)), cs); } catch (e) { return b; } }
   return b;
 }
-function qp(s) {
+function qp(s, cs) {
   s = s.replace(/=\r?\n/g, "");
+  if (s.indexOf("=") < 0) return s;   // nothing encoded
   const bytes = [];
   for (let i = 0; i < s.length; i++) {
-    if (s[i] === "=" && /^[0-9A-Fa-f]{2}$/.test(s.substr(i + 1, 2))) { bytes.push(parseInt(s.substr(i + 1, 2), 16)); i += 2; }
-    else bytes.push(s.charCodeAt(i) & 255);
+    const c = s.charCodeAt(i);
+    if (c === 61 && /^[0-9A-Fa-f]{2}$/.test(s.substr(i + 1, 2))) { bytes.push(parseInt(s.substr(i + 1, 2), 16)); i += 2; }
+    else if (c < 128) bytes.push(c);
+    else { const cp = s.codePointAt(i); if (cp > 0xFFFF) i++; for (const b of new TextEncoder().encode(String.fromCodePoint(cp))) bytes.push(b); }   // a character sent unencoded stays itself
   }
-  try { return new TextDecoder().decode(new Uint8Array(bytes)); } catch (e) { return s; }
+  try { return bytesToText(new Uint8Array(bytes), cs); } catch (e) { return s; }
 }
 function decodeWords(s) {
-  return s.replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (m, cs, enc, txt) => {
+  // Two encoded words in a row are one piece of text: the space between them is not part of it
+  return String(s || "").replace(/(\?=)\s+(?==\?[^?]+\?[bBqQ]\?)/g, "$1").replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (m, cs, enc, txt) => {
     try {
-      if (enc.toUpperCase() === "B") return new TextDecoder().decode(Uint8Array.from(atob(txt), c => c.charCodeAt(0)));
-      return qp(txt.replace(/_/g, " "));
+      if (enc.toUpperCase() === "B") return bytesToText(Uint8Array.from(atob(txt), c => c.charCodeAt(0)), cs);
+      return qp(txt.replace(/_/g, " "), cs);
     } catch (e) { return txt; }
   });
 }
+// The named characters building emails actually use; anything else named becomes a space, as before
+const ENTITIES = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: "\"", apos: "’", rsquo: "’", lsquo: "‘", ldquo: "\"", rdquo: "\"", ndash: "–", mdash: "—", minus: "-", hellip: "…", bull: "•", middot: "·", deg: "°",
+  frac12: "½", frac14: "¼", frac34: "¾", copy: "©", reg: "®", trade: "™", times: "×", eacute: "é", aacute: "á", iacute: "í", oacute: "ó", uacute: "ú", ntilde: "ñ", uuml: "ü", iexcl: "¡", iquest: "¿",
+  ensp: " ", emsp: " ", thinsp: " ", zwnj: "", zwj: "", shy: "" };
+function decodeEntities(s) {
+  return s.replace(/&(#[xX][0-9a-fA-F]{1,6}|#\d{1,7}|[A-Za-z][A-Za-z0-9]{1,12});/g, (m, k) => {
+    if (k[0] === "#") {
+      const n = /^#x/i.test(k) ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10);
+      if (n === 39 || n === 8217) return "’";
+      if (n === 160 || n === 8194 || n === 8195 || n === 8201) return " ";
+      if (n === 173 || (n >= 8203 && n <= 8205) || n === 65279) return "";
+      if (!(n >= 32) || n === 127 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) return " ";
+      return String.fromCodePoint(n);
+    }
+    const v = ENTITIES[k] !== undefined ? ENTITIES[k] : ENTITIES[k.toLowerCase()];
+    return v !== undefined ? v : " ";
+  });
+}
 function stripHtml(h) {
-  return h.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|tr|li|h\d)>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;|&rsquo;/g, "’").replace(/&quot;|&ldquo;|&rdquo;/g, "\"").replace(/&[a-z]+;/g, " ").replace(/[ \t]+/g, " ").replace(/\n\s*\n/g, "\n\n").trim();
+  return decodeEntities(h.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<!--[\s\S]*?-->/g, " ").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|tr|li|h\d)>/gi, "\n")
+    // A tag inside a sentence (bold, a link, a styled span) is not a gap between words: "<b>17th floor</b>." stays "17th floor."
+    .replace(/<\/?(span|strong|b|i|em|u|a|font|sup|sub|small|mark|s|abbr)\b[^>]*>/gi, "").replace(/<[^>]+>/g, " "))
+    .replace(/[ \t\u00A0]+/g, " ").replace(/(\w) ([,.;:!?])(?=\s|$)/g, "$1$2").replace(/\n\s*\n/g, "\n\n").trim();
 }
