@@ -375,7 +375,8 @@ function draftRestore(){
 function draftSoon(){clearTimeout(draftTimer);draftTimer=setTimeout(draftSave,400);}
 form.addEventListener("input",draftSoon);form.addEventListener("change",draftSoon);
 window.addEventListener("pagehide",draftSave);
-$("draftClear").onclick=function(){draftClear();location.href="submit.html"+(LANG_SET?"?lang="+LANG:"")+location.hash;};
+// A plain reload, after emptying the fields: setting the address again does nothing when it ends in #report or #ticket
+$("draftClear").onclick=function(){draftClear();form.reset();location.reload();};
 function fail(msg,el){status.className="status bad";status.textContent=msg;if(el)el.focus();}
 form.onsubmit=function(e){
   e.preventDefault();
