@@ -6,8 +6,9 @@ import { EmailMessage } from "cloudflare:email";
 // Vars: OWNER_EMAIL, FROM_EMAIL, SITE_ORIGIN, API_ORIGIN, TRUSTED_SENDERS, ADMIN_USER, ADMIN_HASH, IMPORT_KEY,
 // ALERTS (optional: "on" turns on email alerts to subscribers; see alertsOn).
 // Cron trigger (hourly): ends water/heat outages that never got a restoration email, and sends "still out?" check-ins.
-// Routes: api.atlanticstreetresidents.com (everything in route() below), plus three paths on the site's own address
-// that this Worker answers instead of GitHub Pages: /, /entry/* and /sitemap.xml (see sitePages).
+// Routes: api.atlanticstreetresidents.com (everything in route() below), plus a few paths on the site's own address
+// that this Worker answers instead of GitHub Pages: /entry/*, /archive*, /water-interruptions*, /sitemap.xml,
+// /index.html* and, optionally, / (see sitePages).
 
 const CATS = ["water","hvac","elev","win","fire","amen","garage","pm","clean","you","other"];
 const ORIGINS = ["https://atlanticstreetresidents.com","http://atlanticstreetresidents.com","https://www.atlanticstreetresidents.com","http://www.atlanticstreetresidents.com","http://localhost:8125"];
@@ -51,7 +52,7 @@ function json(obj, status, request, extra) {
 function html(body, status, extra) {
   return new Response(body, { status: status || 200, headers: Object.assign({ "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }, extra || {}) });
 }
-function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+function esc(s) { s = String(s == null ? "" : s); return /[&<>"]/.test(s) ? s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;") : s; }   // most text has nothing to escape
 function id() { return Date.now().toString(36) + "-" + crypto.randomUUID().slice(0, 8); }
 function todayNY(date) {
   const d = date || new Date();
@@ -166,9 +167,11 @@ async function readDoc(env, name) { return (await getDoc(env, name)).body; }
 async function mutateDoc(env, name, fn, ctx) {
   for (let i = 0; i < 12; i++) {
     const { body, ver } = await getDoc(env, name);
+    const before = name === "pub" ? pubMarks(body) : null;
     const out = await fn(body);
     if (out === false) return body;
     const next = out === undefined || out === true ? body : out;
+    if (before) stampPub(next, before, nyDate());
     const text = JSON.stringify(next);
     if (!env.SQL) { await env.DB.put(name, text); return next; }
     const now = new Date().toISOString();
@@ -185,6 +188,32 @@ async function mutateDoc(env, name, fn, ctx) {
   throw new Error("The record is busy; try again.");
 }
 async function readListDoc(env, name) { const v = await readDoc(env, name); return Array.isArray(v) ? v : []; }
+// When an entry reached the site and when it last changed. The site's pages state these dates (a line on the entry's
+// page, the page's data for search engines, the sitemap), so they have to be the real ones and never the day the
+// incident happened. Every write to the public record passes through mutateDoc, which compares each entry before and
+// after: a new entry gets pd (published) and a changed one md (modified), as New York calendar dates. Entries from
+// before these were kept carry neither, and their pages then give no such date at all (see pageDates).
+function pubSig(x) { return JSON.stringify([x.s, x.title, x.x, x.text, x.d, x.e, x.status, x.confirmed, x.w, x.where, x.c, x.cat, x.t, x.dur, x.stack, x.img, x.updates]); }
+function pubMarks(pub) { const m = {}; for (const x of (pub.incidents || []).concat(pub.reports || [])) if (x && x.id) m[x.id] = pubSig(x); return m; }
+function stampPub(pub, before, today) {
+  for (const x of (pub.incidents || []).concat(pub.reports || [])) {
+    if (!x || !x.id) continue;
+    const was = before[x.id];
+    if (was === undefined) { if (/^b\d+$/.test(x.id)) x.md = today; else if (!x.pd) x.pd = today; }   // an archived row brought into the live record was published long ago: for it this is a change
+    else if (was !== pubSig(x)) x.md = today;
+  }
+}
+// The archived rows (data/incidents.json on the site) all went up with the first copy of that file on 3 September
+// 2026, and two of them were corrected the next day; the file's history in the site's repository shows both. A row
+// added to that file later has to carry its own pd, or its page gives no date.
+const BASE_ROWS = 176, BASE_PUBLISHED = "2026-09-03", BASE_CHANGED = { b169: "2026-09-04", b175: "2026-09-04" };
+function pageDates(x, rid, isBase) {
+  let pd = validDate(x.pd) ? x.pd : "", md = validDate(x.md) ? x.md : "";
+  const m = /^b(\d+)$/.exec(rid);
+  if (m && +m[1] < BASE_ROWS) { if (!pd) pd = BASE_PUBLISHED; if (!md && isBase) md = BASE_CHANGED[rid] || ""; }
+  if (pd && md && md <= pd) md = "";
+  return { pd: pd, md: md };
+}
 function findAnywhere(pub, itemId) {
   return (pub.incidents || []).find(x => x.id === itemId) || (pub.reports || []).find(x => x.id === itemId) || null;
 }
@@ -785,7 +814,7 @@ async function adminImport(request, env, ctx) {
 }
 async function admin(request, env) {
   if (!(await isAdmin(request, env))) {
-    return html("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Review sign-in</title><style>body{font-family:system-ui,sans-serif;max-width:420px;margin:80px auto;padding:0 20px;color:#1B2430}label{display:block;font-size:14px;margin:14px 0 4px}input{font:inherit;width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #AEB7C2;border-radius:8px}button{font:inherit;padding:10px 16px;border-radius:8px;border:1px solid #1B2430;background:#1B2430;color:#fff;cursor:pointer;margin-top:18px}p.small{font-size:13px;color:#5D6877}</style><h1>Review submissions</h1><form method=post action='/admin/login'><label for=u>Username</label><input id=u name=user autocomplete=username required><label for=p>Password</label><input id=p name=pass type=password autocomplete=current-password required><button>Sign in</button></form><p class=small>Signed-in sessions last 7 days.</p>");
+    return html("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Review sign-in</title><style>body{font-family:system-ui,sans-serif;max-width:420px;margin:80px auto;padding:0 20px;color:#1B2430}label{display:block;font-size:14px;margin:14px 0 4px}input{font:inherit;width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #AEB7C2;border-radius:8px}button{font:inherit;padding:10px 16px;border-radius:8px;border:1px solid #1B2430;background:#1B2430;color:#fff;cursor:pointer;margin-top:18px}p.small{font-size:13px;color:#5D6877}</style><h1>Review submissions</h1><form method=post action='/admin/login'><label for=u>Username</label><input id=u name=user autocomplete=username required><label for=p>Password</label><input id=p name=pass type=password autocomplete=current-password required><button>Sign in</button></form><p class=small>Signed-in sessions last 7 days.</p>", 200, { "X-Robots-Tag": "noindex" });
   }
   return html(ADMIN_HTML);
 }
@@ -1708,14 +1737,14 @@ async function feedRss(env) {
   const pub = await readDoc(env, "pub");
   const items = [];
   for (const x of pub.incidents.filter(x => x.t !== "N" && x.c !== "you" && validDate(x.d))) {
-    items.push({ key: x.at || x.d, guid: x.id, title: typeWordEn(x) + ": " + feedTitle(x), link: "#entry-" + x.id, desc: [x.w, x.x].filter(Boolean).join(". "), date: rssDate(x.d, x.at) });
+    items.push({ key: x.at || x.d, guid: x.id, title: typeWordEn(x) + ": " + feedTitle(x), link: "entry/" + encodeURIComponent(x.id), desc: [x.w, x.x].filter(Boolean).join(". "), date: rssDate(x.d, x.at) });
     const xe = String(x.e || "").replace(/^~/, "");
-    if (x.status === "resolved" && validDate(xe)) items.push({ key: xe + "T23", guid: x.id + "-resolved", title: "Resolved: " + feedTitle(x), link: "#entry-" + x.id, desc: "Resolved " + x.e + (x.dur ? " (" + x.dur + ")" : "") + ".", date: rssDate(xe) });
+    if (x.status === "resolved" && validDate(xe)) items.push({ key: xe + "T23", guid: x.id + "-resolved", title: "Resolved: " + feedTitle(x), link: "entry/" + encodeURIComponent(x.id), desc: "Resolved " + x.e + (x.dur ? " (" + x.dur + ")" : "") + ".", date: rssDate(xe) });
   }
   for (const x of pub.reports.filter(x => validDate(x.d))) {
-    items.push({ key: x.at || x.d, guid: x.id, title: "Building issue: " + feedTitle(x), link: "#report-" + x.id, desc: [x.where, x.text].filter(Boolean).join(". "), date: rssDate(x.d, x.at) });
+    items.push({ key: x.at || x.d, guid: x.id, title: "Building issue: " + feedTitle(x), link: "entry/" + encodeURIComponent(x.id), desc: [x.where, x.text].filter(Boolean).join(". "), date: rssDate(x.d, x.at) });
     const xe = String(x.e || "").replace(/^~/, "");
-    if (x.status === "resolved" && validDate(xe)) items.push({ key: xe + "T23", guid: x.id + "-resolved", title: "Resolved: " + feedTitle(x), link: "#report-" + x.id, desc: "Resolved " + x.e + ".", date: rssDate(xe) });
+    if (x.status === "resolved" && validDate(xe)) items.push({ key: xe + "T23", guid: x.id + "-resolved", title: "Resolved: " + feedTitle(x), link: "entry/" + encodeURIComponent(x.id), desc: "Resolved " + x.e + ".", date: rssDate(xe) });
   }
   items.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0));
   const body = '<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>' +
@@ -1868,9 +1897,9 @@ async function pingIndexNow(env, ids) {
 async function announce(env, ctx) {
   const pub = await readDoc(env, "pub"), today = todayNY();
   const mark = x => (x.status || "") + "|" + (x.e || "") + "|" + ((x.updates || []).length);
-  let changed = [], jobs = [], pages = false, allSent = true, tries = 0;
+  let changed = [], jobs = [], pages = false, home = false, allSent = true, tries = 0;
   await mutateDoc(env, "sys", sys => {
-    changed = []; jobs = []; pages = !!sys.pages; allSent = !!sys.pagesTold; tries = sys.pagesTries || 0;
+    changed = []; jobs = []; pages = !!sys.pages; home = !!sys.home; allSent = !!sys.pagesTold; tries = sys.pagesTries || 0;
     const first = !sys.known, known = sys.known || {}, told = sys.told || {}, next = {}, nextTold = {};
     for (const x of pub.incidents.concat(pub.reports)) {
       if (!x || !x.id) continue;
@@ -1892,8 +1921,10 @@ async function announce(env, ctx) {
   }, ctx);
   if (pages) {
     // The site's pages are in use: bring their copy of the record up to date here, so a visitor's request doesn't have to
+    // (no ctx: wait until the copy is stored before going on to the homepage, which takes longer)
     let R = null;
-    try { REC_CACHE = null; R = await siteRecord(env, "en", ctx); } catch (e) { console.log("site record not refreshed: " + (e && e.message)); }
+    try { REC_CACHE = null; R = await siteRecord(env, "en", null); } catch (e) { console.log("site record not refreshed: " + (e && e.message)); }
+    if (home) { try { await keepHome(env); } catch (e) { console.log("homepage not kept: " + (e && e.message)); } }
     if (!allSent && R && tries < 24) {
       // Search engines haven't been given the full list of entry pages yet (the first try can be turned away): once an hour, up to a day
       const ok = await pingIndexNow(env, R.ord);
@@ -1936,14 +1967,18 @@ async function sendAlerts(env, ctx) {
   }
 }
 
-// ---------- the site's own pages: the homepage with the record written into it, a page per entry, the sitemap ----------
-// The site is static files on GitHub Pages. Three routes on its own address point at this Worker instead (Cloudflare
-// dashboard: Workers & Pages > asr-api > Settings > Domains & Routes):
-//   atlanticstreetresidents.com/             the homepage: fetched from GitHub Pages, handed on with the record inside it
-//   atlanticstreetresidents.com/entry/*      one page per entry, so each has its own address, title and link preview
-//   atlanticstreetresidents.com/sitemap.xml  every entry page, for search engines
-// Anything else on that address, and anything that goes wrong here, goes straight through to GitHub Pages. The site
-// works the same with or without these routes; without them it draws a moment later and search engines see less.
+// ---------- the site's own pages: a page per entry, the archive by year, the water report, the sitemap, the homepage ----------
+// The site is static files on GitHub Pages. A few routes on its own address point at this Worker instead (Cloudflare
+// dashboard: Workers & Pages > asr-api > Settings > Domains & Routes; a route matches the query string too, hence the *):
+//   atlanticstreetresidents.com/entry/*               one page per entry, so each has its own address, title and link preview
+//   atlanticstreetresidents.com/archive*              every entry, by year, as plain links (archivePage)
+//   atlanticstreetresidents.com/water-interruptions*  the water report (waterPage)
+//   atlanticstreetresidents.com/sitemap.xml           every page above, for search engines
+//   atlanticstreetresidents.com/index.html*           sent for good to /, with whatever followed the ? kept
+//   atlanticstreetresidents.com/                      optional: the homepage with the record already written into it (keptHome)
+// Plain http on any of these goes for good to the same address on https. Anything else on that address, and anything
+// that goes wrong here, goes straight through to GitHub Pages. The site works the same with or without these routes;
+// without them it draws a moment later and search engines see less.
 function isSiteHost(request, env) {
   try { return new URL(request.url).hostname === new URL(env.SITE_ORIGIN).hostname; } catch (e) { return false; }
 }
@@ -1952,9 +1987,14 @@ async function sitePages(request, env, ctx) {
   if (request.method === "GET" || request.method === "HEAD") {
     try {
       const url = new URL(request.url), path = url.pathname;
+      // One address per page
+      const to = path === "/index.html" ? "/" : (path === "/archive" || path === "/water-interruptions") ? path + "/" : path;
+      if (url.protocol === "http:" || to !== path) return new Response(null, { status: 301, headers: { "Location": "https://" + url.host + to + url.search, "Cache-Control": "public, max-age=3600" } });
       let res = null;
-      if (path === "/" || path === "/index.html") res = await bakeHome(env, ctx, url);
+      if (path === "/") res = await keptHome(env, ctx, url);
       else if (path.startsWith("/entry/")) res = await entryPage(env, ctx, url);
+      else if (path === "/archive/") res = await archivePage(env, ctx, url);
+      else if (path === "/water-interruptions/") res = await waterPage(env, ctx, url);
       else if (path === "/sitemap.xml") res = await siteMap(env, ctx);
       if (res) { notePages(env, ctx); return res; }
     } catch (e) { console.log("site page failed, passing through: " + (e && e.message)); }
@@ -1999,7 +2039,7 @@ async function baseRows(env) {
 async function originHome(env) {
   if (HOME_CACHE && Date.now() - HOME_CACHE.at < 60000) return HOME_CACHE.html;
   try {
-    const r = await fetch(env.SITE_ORIGIN + "/index.html", { headers: { "Accept": "text/html" } });
+    const r = await fetch(env.SITE_ORIGIN + "/", { headers: { "Accept": "text/html" } });
     if (!r.ok) throw new Error("homepage: status " + r.status);
     const text = await r.text();
     if (text.indexOf("</html>") < 0) throw new Error("homepage: incomplete");
@@ -2030,10 +2070,10 @@ function nyDate(ms) {
 // working-out happens once per change to the record and once a day, normally in the background (announce() does it
 // after every change and every hour). The rows come out the same in both languages, so one copy serves both.
 // In memory it is reused for 30 seconds. "full" is for the homepage, which also needs the raw record.
+// Each row also carries pd and md, the dates it reached the site and last changed, where those are on record.
 let REC_CACHE = null;
-let BAKED = null;
 const SITE_FRESH_MS = 30000;
-const REC_KEY = "site:rec", REC_FORMAT = 1;
+const REC_KEY = "site:rec", REC_FORMAT = 2;
 function byTime(a, b) { return (a.ts - b.ts) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0) || (a.i - b.i); }
 async function siteRecord(env, lang, ctx, full) {
   const today = nyDate(), L = lang === "es" ? "es" : "en", key = today + "|" + L;
@@ -2045,16 +2085,19 @@ async function siteRecord(env, lang, ctx, full) {
     try {
       const [row, kept] = await Promise.all([env.SQL.prepare("SELECT ver FROM docs WHERE id = ?").bind("pub").first(), env.DB.get(REC_KEY, "json")]);
       if (row && kept && kept.f === REC_FORMAT && kept.k === row.ver + "|" + today && Array.isArray(kept.rows) && Array.isArray(kept.reps) && Array.isArray(kept.ord))
-        v = { C: C, rows: kept.rows, reps: kept.reps, ord: kept.ord, pages: !!kept.pages, today: today, TODAY: TODAY };
+        v = { C: C, rows: kept.rows, reps: kept.reps, ord: kept.ord, pages: !!kept.pages, ver: row.ver, today: today, TODAY: TODAY };
     } catch (e) { v = null; }   // no table yet, or a damaged copy: work it out below
   }
   if (!v) {
     const [base, doc] = await Promise.all([baseRows(env), getDoc(env, "pub")]), pub = doc.body;
     const ids = new Set(pub.incidents.filter(r => r && r.id).map(r => r.id));
-    const rows = C.normalize(base.filter(r => !(r.id && ids.has(r.id))).concat(pub.incidents));
-    const reps = C.normReports(pub.reports);
+    const old = base.filter(r => !(r.id && ids.has(r.id))), src = old.concat(pub.incidents), rsrc = pub.reports.filter(r => r && r.d);
+    const rows = C.normalize(src), reps = C.normReports(rsrc);
+    const dated = (o, x, isBase) => { const d = pageDates(x, o.id, isBase); if (d.pd) o.pd = d.pd; if (d.md) o.md = d.md; };
+    rows.forEach((o, i) => dated(o, src[i], i < old.length));
+    reps.forEach((o, i) => dated(o, rsrc[i], false));
     const ord = rows.concat(reps).sort(byTime).map(r => r.id);   // oldest first: each entry page links to its neighbours
-    v = { C: C, base: base, pub: pub, rows: rows, reps: reps, ord: ord, pages: false, today: today, TODAY: TODAY };
+    v = { C: C, base: base, pub: pub, rows: rows, reps: reps, ord: ord, pages: false, ver: doc.ver, today: today, TODAY: TODAY };
     if (env.SQL && doc.ver >= 0) {
       const keep = (async () => {
         const sys = await readDoc(env, "sys");
@@ -2072,7 +2115,7 @@ async function siteRecord(env, lang, ctx, full) {
 // >>> copied from index.html by api/gen-site.mjs: change index.html and run it again, never edit this block by hand
 function siteCore(TODAY, LANG) {
 var DAY=86400000;
-var I18N={"en":{"skip":"Skip to the record","hero.kicker":"355 Atlantic Street, Stamford, Connecticut","hero.h1":"The residents' maintenance record","hero.nothing":"Nothing active right now. No outage or open building issue has been reported recently.","hero.more":"and {n} more in the log","hero.add":"Add your ticket or report","hero.browse":"Browse the log","hero.updated":"Last updated {date}. Building notices post within minutes of arriving.","lang.other":"Español","since":"since {date}","dayN":"day {n}","started":"started {date}","updateOn":"update {date}: {text}","lastConfirmed":"last confirmed {date}","nowThrough":"now through {date}","stillGoing":"Still going","resolvedOn":"Resolved {date}","resolved":"Resolved","toDate":"to {date}","aboutDate":"about {date}","facts.upper":"Upper floors (17–26), water or hot water: last interrupted {when}","facts.lower":"Floors 6–16: last interrupted {when}","ago.today":"today","ago.yesterday":"yesterday","ago.days":"{n} days ago","never":"never","stats.problems":"outages and problems on record","stats.water":"unplanned water and hot water outages","stats.recent":"new outages and problems in the last 30 days","cal.stat":"Each square is a day. Water or hot water was interrupted on the upper floors on {n} separate days, {u} of them unplanned; across all floors, {a} days.","type.U":"Outage","type.S":"Planned work","type.N":"Announcement","type.R":"Resident ticket","type.Rs":"Ticket","type.report":"Building issue","rp.anon":"anonymous","rp.by":"by {name}","rp.photoAlt":"Photo: {t}","rp.add":"Report a building issue","tk.add":"Add a ticket from your apartment","lineOf":"{x} line","forwardedBy":"forwarded by {n}","th.date":"Date","th.cat":"Category","th.where":"Where","th.type":"Type","meth.keep.p1":"Resident tickets and reports are self-reported. They describe lived experience in the words of the person who submitted them and are not verified by the building or by anyone else. They can contain mistakes, duplicates, and opinions, and they are reviewed only for relevance and privacy before they appear here, not for accuracy.","meth.keep.p2":"Entries drawn from the residents' Discord are summaries of what people said in the chat, with names, unit numbers, and anything identifying removed. Where the chat described an event the building had also announced, the entry appears as a report alongside the notice rather than as a second incident, so nothing is counted twice.","meth.keep.p4":"Building notices are summarized, not reproduced. The automatic reading of new notices can file something under the wrong category, miss the floors, or leave out a notice that mattered; those errors are corrected as they are noticed.","meth.keep.p5":"This site is run by residents and has no connection to the building's ownership or management. Corrections and missed notices are welcome through the report form.","foot.p3":"About the building: Atlantic Station is the apartment tower at 355 Atlantic Street, Stamford, Connecticut 06901, in downtown Stamford near the Stamford Transportation Center, with residences on floors 6 through 26. It is managed by Bozzuto and was previously managed by Greystar and AVE for its owner, RXR. This independent, resident-run site records maintenance at Atlantic Station: hot water and heating outages, water shutoffs, elevator and garage problems, and other building issues at 355 Atlantic Street, drawn from the building's own notices and from residents' reports.","doc.title":"Atlantic Station, 355 Atlantic Street, Stamford CT: the residents' maintenance record","doc.desc":"Every outage, shutoff, and repair at Atlantic Station, the apartment building at 355 Atlantic Street in downtown Stamford, Connecticut: hot water, heat, elevators, garage, and other building issues, compiled by residents from the building's own notices and residents' reports."},"es":{"skip":"Ir al registro","hero.kicker":"355 Atlantic Street, Stamford, Connecticut","hero.h1":"El registro de mantenimiento de los residentes","hero.nothing":"Nada activo en este momento. No se ha reportado recientemente ninguna interrupción ni problema abierto.","hero.more":"y {n} más en el registro","hero.add":"Agregar su solicitud o reporte","hero.browse":"Ver el registro","hero.updated":"Última actualización: {date}. Los avisos del edificio se publican minutos después de llegar.","lang.other":"English","since":"desde el {date}","dayN":"día {n}","started":"comenzó el {date}","updateOn":"novedad del {date}: {text}","lastConfirmed":"confirmado por última vez el {date}","nowThrough":"ahora, hasta el {date}","stillGoing":"Continúa","resolvedOn":"Resuelto el {date}","resolved":"Resuelto","toDate":"hasta el {date}","aboutDate":"aprox. {date}","facts.upper":"Pisos altos (17–26), agua o agua caliente: última interrupción {when}","facts.lower":"Pisos 6–16: última interrupción {when}","ago.today":"hoy","ago.yesterday":"ayer","ago.days":"hace {n} días","never":"nunca","stats.problems":"interrupciones y problemas registrados","stats.water":"interrupciones imprevistas de agua y agua caliente","stats.recent":"interrupciones y problemas nuevos en los últimos 30 días","cal.stat":"Cada cuadro es un día. El agua o el agua caliente se interrumpió en los pisos altos durante {n} días distintos, {u} de ellos de forma imprevista; en todos los pisos, {a} días.","type.U":"Interrupción","type.S":"Trabajo programado","type.N":"Anuncio","type.R":"Solicitud de residente","type.Rs":"Solicitud","type.report":"Problema del edificio","rp.anon":"anónimo","rp.by":"por {name}","rp.photoAlt":"Foto: {t}","rp.add":"Reportar un problema del edificio","tk.add":"Agregar una solicitud de su apartamento","lineOf":"línea {x}","forwardedBy":"reenviado por {n}","th.date":"Fecha","th.cat":"Categoría","th.where":"Dónde","th.type":"Tipo","meth.keep.p1":"Las solicitudes y reportes de residentes son autorreportados. Describen la experiencia vivida con las palabras de quien los envió y no los verifica el edificio ni nadie más. Pueden contener errores, duplicados y opiniones, y se revisan solo por pertinencia y privacidad antes de publicarse, no por exactitud.","meth.keep.p2":"Las entradas tomadas del Discord de los residentes son resúmenes de lo que se dijo en el chat, sin nombres, números de apartamento ni nada que identifique a alguien. Cuando el chat describió un evento que el edificio también anunció, la entrada aparece como reporte junto al aviso y no como un segundo incidente, para no contar nada dos veces.","meth.keep.p4":"Los avisos del edificio se resumen, no se reproducen. La lectura automática de los avisos nuevos puede archivar algo en la categoría equivocada, omitir los pisos o dejar fuera un aviso importante; esos errores se corrigen a medida que se notan.","meth.keep.p5":"Este sitio lo mantienen residentes y no tiene relación con los dueños ni la administración del edificio. Las correcciones y los avisos omitidos son bienvenidos mediante el formulario de reportes.","foot.p3":"Sobre el edificio: Atlantic Station es la torre de apartamentos en 355 Atlantic Street, Stamford, Connecticut 06901, en el centro de Stamford cerca del Stamford Transportation Center, con residencias en los pisos 6 a 26. La administra Bozzuto y antes la administraron Greystar y AVE para su dueño, RXR. Este sitio independiente, mantenido por residentes, registra el mantenimiento en Atlantic Station: interrupciones de agua caliente y calefacción, cortes de agua, problemas de ascensores y del garaje y otros problemas del edificio en 355 Atlantic Street, a partir de los avisos del propio edificio y de los reportes de residentes.","doc.title":"Atlantic Station, 355 Atlantic Street, Stamford CT: el registro de mantenimiento de los residentes","doc.desc":"Cada interrupción, corte y reparación en Atlantic Station, el edificio de apartamentos en 355 Atlantic Street, en el centro de Stamford, Connecticut: agua caliente, calefacción, ascensores, garaje y otros problemas del edificio, recopilados por residentes a partir de los avisos del propio edificio y de los reportes de residentes."}};
+var I18N={"en":{"skip":"Skip to the record","hero.kicker":"355 Atlantic Street, Stamford, CT 06901","hero.h1":"Outages and repairs at Atlantic Station in Stamford","hero.nothing":"Nothing active right now. No outage or open building issue has been reported recently.","hero.more":"and {n} more in the log","hero.add":"Add your ticket or report","hero.browse":"Browse the log","hero.updated":"Last updated {date}. Building notices post within minutes of arriving.","lang.other":"Español","since":"since {date}","dayN":"day {n}","started":"started {date}","updateOn":"update {date}: {text}","lastConfirmed":"last confirmed {date}","nowThrough":"now through {date}","stillGoing":"Still going","resolvedOn":"Resolved {date}","resolved":"Resolved","toDate":"to {date}","aboutDate":"about {date}","facts.upper":"Upper floors (17–26), water or hot water: last interrupted {when}","facts.lower":"Floors 6–16: last interrupted {when}","ago.today":"today","ago.yesterday":"yesterday","ago.days":"{n} days ago","never":"never","stats.problems":"outages and problems on record","stats.water":"unplanned water and plumbing incidents","stats.recent":"new outages and problems in the last 30 days","cal.stat":"Each square is a day. Water or hot water was interrupted on the upper floors on {n} separate days, {u} of them unplanned; across all floors, {a} days.","type.U":"Outage","type.S":"Planned work","type.N":"Announcement","type.R":"Resident ticket","type.Rs":"Ticket","type.report":"Building issue","rp.anon":"anonymous","rp.by":"by {name}","rp.photoAlt":"Photo: {t}","rp.add":"Report a building issue","tk.add":"Add a ticket from your apartment","lineOf":"{x} line","forwardedBy":"forwarded by {n}","th.date":"Date","th.cat":"Category","th.where":"Where","th.type":"Type","meth.keep.p1":"Resident tickets and reports are self-reported. They describe lived experience in the words of the person who submitted them and are not verified by the building or by anyone else. They can contain mistakes, duplicates, and opinions, and they are reviewed only for relevance and privacy before they appear here, not for accuracy.","meth.keep.p2":"Entries drawn from the residents' Discord are summaries of what people said in the chat, with names, unit numbers, and anything identifying removed. Where the chat described an event the building had also announced, the entry appears as a report alongside the notice rather than as a second incident, so nothing is counted twice.","meth.keep.p3":"The building's own notices on file go back to late 2020; anything earlier appears only where residents have added it.","meth.keep.p4":"Building notices are summarized, not reproduced. The automatic reading of new notices can file something under the wrong category, miss the floors, or leave out a notice that mattered; those errors are corrected as they are noticed.","meth.keep.p5":"This site is run by residents and has no connection to the building's ownership or management. Corrections and missed notices are welcome through the report form.","foot.p3":"About the building: Atlantic Station is the apartment tower at 355 Atlantic Street, Stamford, Connecticut 06901, in downtown Stamford near the Stamford Transportation Center, with residences on floors 6 through 26. It is managed by Bozzuto and was previously managed by Greystar and AVE for its owner, RXR. This independent, resident-run site records maintenance at Atlantic Station: hot water and heating outages, water shutoffs, elevator and garage problems, and other building issues at 355 Atlantic Street, drawn from the building's own notices and from residents' reports.","doc.title":"Atlantic Station Stamford | 355 Atlantic Street Resident Log","doc.desc":"Explore the resident-run maintenance log for Atlantic Station at 355 Atlantic Street in Stamford, CT. See water outages, elevator repairs and planned work.","nav.log":"Full log","showing":"Showing {a} of {b}","scope.water":"Water interruptions report","scope.archive":"All entries by year","meth.count.l1":"An incident is an “outage” when the building called it an emergency, an outage, a failure, or a leak, and “planned work” when it was announced in advance. Everything else is an announcement.","meth.count.l2":"Floors come from the notice. When a notice named no floors, the incident is counted for the whole building.","meth.count.l3":"An outage stays “still going” until the building announces it is fixed, or a resident or the site's editor marks it resolved. Water and heat outages with no restoration notice are assumed to have ended the same day, and end dates marked “about” are estimates.","meth.count.l4":"Durations for water incidents come from the timestamps of the building's own emails. Where the building said cold water was back but hot water was not, the hot water date is the one used."},"es":{"skip":"Ir al registro","hero.kicker":"355 Atlantic Street, Stamford, CT 06901","hero.h1":"Interrupciones y reparaciones en Atlantic Station, Stamford","hero.nothing":"Nada activo en este momento. No se ha reportado recientemente ninguna interrupción ni problema abierto.","hero.more":"y {n} más en el registro","hero.add":"Agregar su solicitud o reporte","hero.browse":"Ver el registro","hero.updated":"Última actualización: {date}. Los avisos del edificio se publican minutos después de llegar.","lang.other":"English","since":"desde el {date}","dayN":"día {n}","started":"comenzó el {date}","updateOn":"novedad del {date}: {text}","lastConfirmed":"confirmado por última vez el {date}","nowThrough":"ahora, hasta el {date}","stillGoing":"Continúa","resolvedOn":"Resuelto el {date}","resolved":"Resuelto","toDate":"hasta el {date}","aboutDate":"aprox. {date}","facts.upper":"Pisos altos (17–26), agua o agua caliente: última interrupción {when}","facts.lower":"Pisos 6–16: última interrupción {when}","ago.today":"hoy","ago.yesterday":"ayer","ago.days":"hace {n} días","never":"nunca","stats.problems":"interrupciones y problemas registrados","stats.water":"incidentes imprevistos de agua y plomería","stats.recent":"interrupciones y problemas nuevos en los últimos 30 días","cal.stat":"Cada cuadro es un día. El agua o el agua caliente se interrumpió en los pisos altos durante {n} días distintos, {u} de ellos de forma imprevista; en todos los pisos, {a} días.","type.U":"Interrupción","type.S":"Trabajo programado","type.N":"Anuncio","type.R":"Solicitud de residente","type.Rs":"Solicitud","type.report":"Problema del edificio","rp.anon":"anónimo","rp.by":"por {name}","rp.photoAlt":"Foto: {t}","rp.add":"Reportar un problema del edificio","tk.add":"Agregar una solicitud de su apartamento","lineOf":"línea {x}","forwardedBy":"reenviado por {n}","th.date":"Fecha","th.cat":"Categoría","th.where":"Dónde","th.type":"Tipo","meth.keep.p1":"Las solicitudes y reportes de residentes son autorreportados. Describen la experiencia vivida con las palabras de quien los envió y no los verifica el edificio ni nadie más. Pueden contener errores, duplicados y opiniones, y se revisan solo por pertinencia y privacidad antes de publicarse, no por exactitud.","meth.keep.p2":"Las entradas tomadas del Discord de los residentes son resúmenes de lo que se dijo en el chat, sin nombres, números de apartamento ni nada que identifique a alguien. Cuando el chat describió un evento que el edificio también anunció, la entrada aparece como reporte junto al aviso y no como un segundo incidente, para no contar nada dos veces.","meth.keep.p3":"Los avisos del edificio en archivo se remontan a finales de 2020; cualquier cosa anterior aparece solo donde los residentes la agregaron.","meth.keep.p4":"Los avisos del edificio se resumen, no se reproducen. La lectura automática de los avisos nuevos puede archivar algo en la categoría equivocada, omitir los pisos o dejar fuera un aviso importante; esos errores se corrigen a medida que se notan.","meth.keep.p5":"Este sitio lo mantienen residentes y no tiene relación con los dueños ni la administración del edificio. Las correcciones y los avisos omitidos son bienvenidos mediante el formulario de reportes.","foot.p3":"Sobre el edificio: Atlantic Station es la torre de apartamentos en 355 Atlantic Street, Stamford, Connecticut 06901, en el centro de Stamford cerca del Stamford Transportation Center, con residencias en los pisos 6 a 26. La administra Bozzuto y antes la administraron Greystar y AVE para su dueño, RXR. Este sitio independiente, mantenido por residentes, registra el mantenimiento en Atlantic Station: interrupciones de agua caliente y calefacción, cortes de agua, problemas de ascensores y del garaje y otros problemas del edificio en 355 Atlantic Street, a partir de los avisos del propio edificio y de los reportes de residentes.","doc.title":"Atlantic Station Stamford | Registro de residentes de 355 Atlantic Street","doc.desc":"Consulte el registro de mantenimiento que llevan los residentes de Atlantic Station, en 355 Atlantic Street, Stamford, CT: cortes de agua, reparaciones de ascensores y trabajos programados.","nav.log":"Registro completo","showing":"Mostrando {a} de {b}","scope.water":"Informe de interrupciones de agua","scope.archive":"Todas las entradas por año","meth.count.l1":"Un incidente es una “interrupción” cuando el edificio lo llamó emergencia, interrupción, falla o fuga, y “trabajo programado” cuando se anunció con anticipación. Todo lo demás es un anuncio.","meth.count.l2":"Los pisos provienen del aviso. Cuando un aviso no nombró pisos, el incidente se cuenta para todo el edificio.","meth.count.l3":"Una interrupción sigue como “continúa” hasta que el edificio anuncia que se resolvió, o un residente o el editor del sitio la marca como resuelta. Las interrupciones de agua y calefacción sin aviso de restablecimiento se consideran terminadas el mismo día, y las fechas de fin marcadas como “aprox.” son estimaciones.","meth.count.l4":"La duración de los incidentes de agua proviene de la hora de los propios correos del edificio. Cuando el edificio dijo que el agua fría volvió pero el agua caliente no, se usa la fecha del agua caliente."}};
 var MONTHS={en:["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"],es:["ene","feb","mar","abr","may","jun","jul","ago","sept","oct","nov","dic"]};
 var WDAYS={en:["Sun","Mon","Tue","Wed","Thu","Fri","Sat"],es:["dom","lun","mar","mié","jue","vie","sáb"]};
 var CATS=[
@@ -2217,7 +2260,7 @@ function siteHero(R) {
     const u = C.lastUpdate(r);
     if (u) { let txt = String(u.text); if (txt.length > 110) txt = txt.slice(0, 108).replace(/\s+\S*$/, "") + "…"; bits.push(esc(t("updateOn", { date: C.fmtShort(C.parse(u.d).getTime()), text: txt }))); }
     if (r.open && (TODAY - C.parse(r.lastConfirmed).getTime()) > 14 * DAY) bits.push(esc(t("lastConfirmed", { date: C.fmtShort(C.parse(r.lastConfirmed).getTime()) })));
-    return '<li><a href="/entry/' + encodeURIComponent(r.id) + '">' + esc(r.s) + '</a><span class="meta">' + bits.join(" · ") + '</span></li>';
+    return '<li><a href="/entry/' + encodeURIComponent(r.id) + '">' + esc(r.s) + '</a> <span class="meta">' + bits.join(" · ") + '</span></li>';
   };
   const banner = (R.pub.banner && R.pub.banner.text) || "";
   const out = { calm: false };
@@ -2227,7 +2270,7 @@ function siteHero(R) {
   const soon = rows.filter(r => r.t === "S" && !r.m && r.te >= TODAY).sort((a, b) => a.ts - b.ts);
   out.soon = soon.slice(0, 4).map(r => {
     const when = r.ts <= TODAY ? t("nowThrough", { date: C.fmtDay(r.te) }) : (C.fmtDay(r.ts) + (r.te > r.ts ? " – " + C.fmtDay(r.te) : ""));
-    return '<li><a href="/entry/' + encodeURIComponent(r.id) + '">' + esc(r.s) + '</a><span class="meta">' + esc(C.cap(when)) + (r.w && r.s.indexOf(r.w) < 0 ? " · " + esc(C.placeName(r.w)) : "") + '</span></li>';
+    return '<li><a href="/entry/' + encodeURIComponent(r.id) + '">' + esc(r.s) + '</a> <span class="meta">' + esc(C.cap(when)) + (r.w && r.s.indexOf(r.w) < 0 ? " · " + esc(C.placeName(r.w)) : "") + '</span></li>';
   }).join("");
   const lastHit = test => { let best = null; rows.forEach(r => { if (r.c !== "water" || r.t === "N" || r.ts > TODAY || !test(r.w)) return; const v = Math.min(r.te, TODAY); if (best === null || v > best) best = v; }); return best; };
   const up = lastHit(C.reachesUpper), low = lastHit(C.reachesLower);
@@ -2236,7 +2279,7 @@ function siteHero(R) {
   const probs = rows.filter(isProblem).length + reps.length;
   const recent = rows.filter(r => isProblem(r) && r.ts <= TODAY && (TODAY - r.ts) <= 30 * DAY).length + reps.filter(r => r.ts <= TODAY && (TODAY - r.ts) <= 30 * DAY).length;
   const wateru = rows.filter(r => r.c === "water" && r.t === "U").length;
-  out.stats = '<div><b>' + probs + '</b><span>' + esc(t("stats.problems")) + '</span></div><div><b>' + wateru + '</b><span>' + esc(t("stats.water")) + '</span></div><div><b>' + recent + '</b><span>' + esc(t("stats.recent")) + '</span></div>';
+  out.stats = '<div><b>' + probs + '</b> <span>' + esc(t("stats.problems")) + '</span></div> <div><b>' + wateru + '</b> <span>' + esc(t("stats.water")) + '</span></div> <div><b>' + recent + '</b> <span>' + esc(t("stats.recent")) + '</span></div>';
   const newest = Math.max.apply(null, rows.concat(reps).filter(r => !r.m && r.ts <= TODAY).map(r => Math.min(TODAY, Math.max(r.ts, C.parse(r.lastConfirmed).getTime()))));
   out.updated = isFinite(newest) ? esc(t("hero.updated", { date: C.fmt(newest) })) : "";
   // Days with water interrupted (the sentence over the calendar)
@@ -2252,15 +2295,15 @@ function siteLists(R) {
   const pill = (k, label, extra) => '<span class="pill' + (extra ? " " + extra : "") + '" style="--pc:var(--c-' + C.catOf(k).k + ');--pt:var(--t-' + C.catOf(k).k + ')">' + esc(label || C.catName(k)) + '</span>';
   const newest = (a, b) => (b.ts - a.ts) || (b.i - a.i);
   const link = r => '<a href="/entry/' + encodeURIComponent(r.id) + '">' + esc(r.s) + '</a>';
-  const what = r => { const u = C.lastUpdate(r); return '<td class="what"><strong>' + link(r) + '</strong>' + (r.x ? '<span class="x">' + esc(r.x) + '</span>' : '') + (u ? '<span class="upd">' + esc(t("updateOn", { date: C.fmtShort(C.parse(u.d).getTime()), text: u.text })) + '</span>' : '') + '</td>'; };
+  const what = r => { const u = C.lastUpdate(r); return '<td class="what"><strong>' + link(r) + '</strong>' + (r.x ? ' <span class="x">' + esc(r.x) + '</span>' : '') + (u ? ' <span class="upd">' + esc(t("updateOn", { date: C.fmtShort(C.parse(u.d).getTime()), text: u.text })) + '</span>' : '') + '</td>'; };
   const when = r => {
     let h = esc(C.fmtRow(r));
-    if (r.open) h += '<span class="st open">' + esc(t("stillGoing")) + '</span><span class="end">' + esc(t("dayN", { n: Math.round((TODAY - r.ts) / DAY) + 1 })) + '</span>';
-    else if (r.e && r.e > r.d) h += '<span class="end">' + esc(r.est ? t("toDate", { date: t("aboutDate", { date: C.fmt(r.e) }) }) : t("toDate", { date: C.fmt(r.e) })) + '</span>';
-    if (r.dur) h += '<span class="end">' + esc(C.durT(r.dur)) + '</span>';
+    if (r.open) h += ' <span class="st open">' + esc(t("stillGoing")) + '</span> <span class="end">' + esc(t("dayN", { n: Math.round((TODAY - r.ts) / DAY) + 1 })) + '</span>';
+    else if (r.e && r.e > r.d) h += ' <span class="end">' + esc(r.est ? t("toDate", { date: t("aboutDate", { date: C.fmt(r.e) }) }) : t("toDate", { date: C.fmt(r.e) })) + '</span>';
+    if (r.dur) h += ' <span class="end">' + esc(C.durT(r.dur)) + '</span>';
     return h;
   };
-  const where = r => esc(C.placeName(r.w)) + (r.stack ? ", " + esc(t("lineOf", { x: r.stack })) : "") + (r.copies > 1 ? '<span class="end">' + esc(t("forwardedBy", { n: r.copies })) + '</span>' : '');
+  const where = r => esc(C.placeName(r.w)) + (r.stack ? ", " + esc(t("lineOf", { x: r.stack })) : "") + (r.copies > 1 ? ' <span class="end">' + esc(t("forwardedBy", { n: r.copies })) + '</span>' : '');
   const log = R.rows.slice().sort(newest).slice(0, 25).map(r => '<tr id="entry-' + esc(r.id) + '" data-id="' + esc(r.id) + '"><td class="dt">' + when(r) + '</td><td class="cat">' + (r.c === "you" ? pill(r.cat, C.tcatName(r.cat), "tk") : pill(r.c)) + '</td><td class="typ ' + esc(String(r.t).toLowerCase()) + '">' + esc(C.typeWord(r)) + '</td>' + what(r) + '<td class="where">' + where(r) + '</td></tr>').join("");
   const tickets = R.rows.filter(r => r.c === "you").sort(newest).slice(0, 10).map(r => '<tr data-id="' + esc(r.id) + '"><td class="dt">' + esc(C.fmtRow(r)) + '</td><td class="cat">' + pill(r.cat, C.tcatName(r.cat)) + '</td><td class="where">' + where(r) + '</td>' + what(r) + '</tr>').join("");
   const reports = R.reps.slice().sort((a, b) => (b.open - a.open) || b.ts - a.ts).slice(0, 6).map(r => {
@@ -2269,7 +2312,8 @@ function siteLists(R) {
     if (r.w) meta.push(C.placeName(r.w)); if (r.stack) meta.push(t("lineOf", { x: r.stack })); meta.push(r.name && !r.anon ? t("rp.by", { name: r.name }) : t("rp.anon"));
     return '<article class="report" id="report-' + esc(r.id) + '"><div class="body"><p class="meta">' + esc(meta.join(" · ")) + '</p><h3>' + link(r) + '</h3><p>' + esc(r.x) + '</p><div class="foot">' + pill(r.c, C.tcatName(r.cat)) + '</div></div></article>';
   }).join("");
-  return { log: log, tickets: tickets, reports: reports };
+  const lfoot = '<span>' + esc(t("showing", { a: Math.min(25, R.rows.length), b: R.rows.length })) + '</span> <a href="/archive/">' + esc(t("scope.archive")) + '</a>';
+  return { log: log, tickets: tickets, reports: reports, lfoot: lfoot };
 }
 // The homepage from GitHub Pages, with the record written into the places index.html marks with <!--b:name--> comments.
 // The file is cut at its markers once (homeParts), so writing a fresh page is one pass over it.
@@ -2280,19 +2324,11 @@ function homeParts(text) {
   parts.push(text.slice(at));
   return parts;   // text, name, text, name, ..., text
 }
-async function bakeHome(env, ctx, url) {
-  const lang = url.searchParams.get("lang") === "es" ? "es" : "en";
-  const done = BAKED && BAKED[lang];
-  if (done && Date.now() - done.at < SITE_FRESH_MS) return html(done.html, 200, { "Cache-Control": "public, max-age=60" });
-  const html0 = await originHome(env);
-  if (!HOME_CACHE.parts) HOME_CACHE.parts = homeParts(html0);
-  const parts = HOME_CACHE.parts;
-  if (parts.indexOf("data") < 0 || parts.indexOf("active") !== 1) return null;   // a homepage from before the markers existed: hand it on untouched
-  const R = await siteRecord(env, "en", ctx, true);
-  sweepSoon(env, ctx);
+function homeHtml(env, R, parts) {
+  if (parts.indexOf("data") < 0 || parts.indexOf("active") !== 1) return null;   // a homepage from before the markers existed
   const live = sitePub(R.pub); live.caps = caps(env);
   const hero = siteHero(R), lists = siteLists(R);
-  const fill = { active: hero.active, soon: hero.soon, facts: hero.facts, stats: hero.stats, updated: hero.updated, calstat: hero.calstat, tickets: lists.tickets, reports: lists.reports, log: lists.log,
+  const fill = { active: hero.active, soon: hero.soon, facts: hero.facts, stats: hero.stats, updated: hero.updated, calstat: hero.calstat, tickets: lists.tickets, reports: lists.reports, log: lists.log, lfoot: lists.lfoot,
     data: '<script id="asr-data" type="application/json">' + safeJson({ at: Date.now(), pages: true, base: R.base, live: live }) + '</script>' };
   const out = [];
   for (let i = 0; i < parts.length; i++) {
@@ -2302,23 +2338,170 @@ async function bakeHome(env, ctx, url) {
       // Everything before the first marker: the head, and the opening of the hero
       p = p.replace('class="wrap skel" id="hero"', 'class="wrap" id="hero"');
       if (hero.calm) p = p.replace('<div class="alert" id="alert"', '<div class="alert ok" id="alert"');
-      if (lang === "es") {
-        // A Spanish address gets a Spanish head; the page's own script puts the rest of the page into Spanish
-        const es = siteCore(R.TODAY, "es");
-        p = p.replace('<html lang="en">', '<html lang="es">')
-          .replace(/<title>[^<]*<\/title>/, '<title>' + esc(es.t("doc.title")) + '</title>')
-          .replace(/<meta name="description" content="[^"]*">/, '<meta name="description" content="' + esc(es.t("doc.desc")) + '">')
-          .replace('<link rel="canonical" href="' + env.SITE_ORIGIN + '/">', '<link rel="canonical" href="' + env.SITE_ORIGIN + '/?lang=es">');
-      }
     } else if (i === 2 && hero.soon) p = p.replace('aria-labelledby="soonH" hidden>', 'aria-labelledby="soonH">');   // between "active" and "soon": the Coming up box
     out.push(p);
   }
-  const page = out.join("");
-  BAKED = BAKED || {}; BAKED[lang] = { at: Date.now(), html: page };
-  return html(page, 200, { "Cache-Control": "public, max-age=60" });
+  return out.join("");
+}
+// Writing that page takes more processor time than the free plan allows one request, so a request for / never does
+// it. The finished page is kept in KV under "site:home", stamped with the version of the live record and the day
+// (the way the record itself is kept under "site:rec"); a request reads the stamp and hands the kept page on, or,
+// when there is none or it is out of date, lets GitHub Pages answer with the static page, which then draws itself.
+// announce() rewrites the kept page after every change to the record and every hour, once the / route is in use
+// (sys.home, set the first time a request for / reaches this Worker). The kept page is in English: an address with
+// anything after a ? (a language, a filter) is left to the static page, as the route itself only matches a bare /.
+const HOME_KEY = "site:home", HOME_FORMAT = 1;
+async function keptHome(env, ctx, url) {
+  if (url.search || !env.SQL) return null;
+  let row = null, kept = null;
+  try { [row, kept] = await Promise.all([env.SQL.prepare("SELECT ver FROM docs WHERE id = ?").bind("pub").first(), env.DB.getWithMetadata(HOME_KEY, "stream")]); }
+  catch (e) { row = null; kept = null; }   // no table yet: then nothing is kept either
+  if (row && kept && kept.value && kept.metadata && kept.metadata.k === HOME_FORMAT + "|" + row.ver + "|" + nyDate())
+    return new Response(kept.value, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=60" } });
+  if (kept && kept.value) { try { await kept.value.cancel(); } catch (e) {} }
+  else noteHome(env, ctx);   // no kept page at all: this may be the first request since the route was added
+  return null;
+}
+// Bring the kept homepage up to date; does nothing when it already matches the record, the day and index.html.
+async function keepHome(env) {
+  if (!env.SQL) return false;
+  const text = await originHome(env);
+  if (!HOME_CACHE.parts) HOME_CACHE.parts = homeParts(text);
+  if (!HOME_CACHE.sha) HOME_CACHE.sha = await sha(text);
+  const [row, stamp] = await Promise.all([env.SQL.prepare("SELECT ver FROM docs WHERE id = ?").bind("pub").first(), env.DB.get(HOME_KEY + ":k", "json")]);
+  if (!row) return false;
+  if (stamp && stamp.k === HOME_FORMAT + "|" + row.ver + "|" + nyDate() && stamp.h === HOME_CACHE.sha) return false;
+  const R = await siteRecord(env, "en", null, true);
+  const page = homeHtml(env, R, HOME_CACHE.parts);
+  if (!page) return false;
+  const k = HOME_FORMAT + "|" + R.ver + "|" + R.today;
+  await env.DB.put(HOME_KEY, page, { metadata: { k: k } });
+  await env.DB.put(HOME_KEY + ":k", JSON.stringify({ k: k, h: HOME_CACHE.sha, at: Date.now() }));
+  return true;
+}
+// The first time a request for / reaches this Worker, remember that the route is in use and write the first kept page.
+let HOME_NOTED = false;
+function noteHome(env, ctx) {
+  if (HOME_NOTED) return;
+  HOME_NOTED = true;
+  const p = (async () => {
+    let fresh = false;
+    await mutateDoc(env, "sys", sys => { fresh = false; if (sys.home) return false; sys.home = nyDate(); fresh = true; }, ctx);
+    if (fresh) await keepHome(env);
+  })().catch(e => console.log("noteHome failed: " + (e && e.message)));
+  if (ctx && ctx.waitUntil) ctx.waitUntil(p);
 }
 
-const ENTRY_CSS = ":root{--bg:#F4F6F8;--paper:#FFFFFF;--ink:#1B2430;--muted:#5D6877;--line:#D8DDE3;--line-strong:#AEB7C2;--zebra:#F8FAFB;--hover:#EEF3F8;--harbor:#16202B;--harbor-ink:#E9EEF3;--harbor-muted:#A9B8C8;--chip:#E6EAEE;--chip-on:#1B2430;--chip-on-ink:#F4F6F8;--focus:#2B6CB0;--c-water:#2B6CB0;--c-hvac:#DD6B20;--c-elev:#6B46C1;--c-win:#2C7A7B;--c-fire:#C53030;--c-amen:#B7791F;--c-garage:#5B6779;--c-pm:#38A169;--c-clean:#0E9488;--c-you:#D53F8C;--c-other:#7C8B9A;--t-water:#1E4E80;--t-hvac:#93410F;--t-elev:#52309A;--t-win:#1B5657;--t-fire:#9B1F1F;--t-amen:#734A0C;--t-garage:#3F4957;--t-pm:#1F5F3A;--t-clean:#0A5A52;--t-you:#9C1F60;--t-other:#4F5B68;--amber:#C98A1B;--amber-ink:#8A5A0B;--ok:#2F855A;--mark:#FFF1B8;--bad:#B91C1C;}@media (prefers-color-scheme: dark){:root{--bg:#0F151C;--paper:#171F29;--ink:#E6EAEF;--muted:#A3AEBC;--line:#2A333E;--line-strong:#465262;--zebra:#1A222D;--hover:#232E3B;--harbor:#0B1118;--harbor-ink:#E9EEF3;--harbor-muted:#A0B0C2;--chip:#232D38;--chip-on:#E6EAEF;--chip-on-ink:#0F151C;--focus:#6FA6E8;--c-water:#4F8FD6;--c-hvac:#EE8A3F;--c-elev:#8F74E3;--c-win:#3FA79B;--c-fire:#E25C5C;--c-amen:#D4A040;--c-garage:#8A97A9;--c-pm:#4CBF7E;--c-clean:#2FB8AA;--c-you:#E86AA6;--c-other:#8C9BAA;--t-water:#9CC4F2;--t-hvac:#F6B27F;--t-elev:#C2B1F5;--t-win:#86D3C9;--t-fire:#F5A3A3;--t-amen:#EBC883;--t-garage:#BCC6D2;--t-pm:#94DDB3;--t-clean:#7FDACF;--t-you:#F4A9CB;--t-other:#BCC6D0;--amber:#E0A23A;--amber-ink:#E9B65E;--ok:#4CBF7E;--mark:#5A4A12;--bad:#F07A7A;}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:\"IBM Plex Sans\",system-ui,-apple-system,\"Segoe UI\",Helvetica,Arial,sans-serif;font-size:16px;line-height:1.55;font-variant-numeric:tabular-nums}a{color:inherit}h1{font-family:\"Fraunces\",\"Iowan Old Style\",Georgia,serif;font-weight:500;letter-spacing:-0.01em;font-size:36px;line-height:1.12;margin:0 0 14px}.wrap{max-width:760px;margin:0 auto;padding:0 24px}@media (max-width:600px){.wrap{padding:0 16px}h1{font-size:28px}}.skip{position:absolute;left:12px;top:-60px;z-index:5;background:var(--paper);color:var(--ink);padding:10px 14px;border-radius:8px;font-weight:600;text-decoration:none}.skip:focus{top:10px}:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.nav{background:var(--harbor);color:var(--harbor-ink)}.nav .wrap{display:flex;align-items:center;gap:12px;height:56px}.brand{font-family:\"Fraunces\",Georgia,serif;font-size:18px;text-decoration:none;white-space:nowrap}.navr{margin-left:auto;display:flex;align-items:center;gap:14px}.lang{border:1px solid rgba(255,255,255,.25);border-radius:8px;padding:7px 10px;font-size:14px;line-height:1.2;text-decoration:none;white-space:nowrap}.back{color:var(--harbor-muted);text-decoration:none;font-size:15px;white-space:nowrap;padding:10px 0}@media (max-width:480px){.brand{font-size:16px}.navr{gap:10px}.back{font-size:14px}}@media (max-width:420px){.nav .wrap{padding:0 12px;gap:8px}.brand{font-size:15px}.lang{padding:7px 8px;font-size:13px}}@media (max-width:400px){.back{display:none}}main.wrap{padding-top:32px;padding-bottom:48px}.kicker{font-size:14px;color:var(--muted);margin:0 0 8px}.meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;color:var(--muted);font-size:15px;margin:0 0 18px}.pill{display:inline-block;padding:2px 9px;border-radius:12px;font-size:14px;line-height:1.4;color:var(--pt);background:color-mix(in srgb,var(--pc) 13%,transparent);border:1px solid color-mix(in srgb,var(--pc) 28%,transparent)}.pill.tk{background:transparent;border-style:dashed}.typ{color:var(--ink)}.typ.u{font-weight:600;color:var(--t-fire)}.typ.r{font-weight:600;color:var(--t-you)}.st{display:inline-block;font-size:13px;font-weight:600;padding:1px 8px;border-radius:10px;background:color-mix(in srgb,var(--amber) 18%,transparent);color:var(--amber-ink);border:1px solid color-mix(in srgb,var(--amber) 40%,transparent)}.desc{font-size:17px;margin:0 0 16px;white-space:pre-line;overflow-wrap:anywhere}.updates{margin:0 0 18px;padding-left:20px}.updates li{margin:0 0 4px}.photos{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 8px}.photos img{width:230px;max-width:100%;height:auto;aspect-ratio:4/3;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}.actions{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0}.btn{display:inline-flex;align-items:center;background:var(--ink);color:var(--bg);text-decoration:none;font-weight:600;font-size:15px;padding:11px 18px;border-radius:8px;min-height:44px}.btn.secondary{background:transparent;color:var(--ink);border:1px solid var(--line-strong)}.callout{border-left:3px solid var(--amber);padding:10px 16px;background:var(--paper);border-radius:0 10px 10px 0;margin:24px 0;color:var(--muted);font-size:15px}.callout p{margin:0}.pn{display:flex;justify-content:space-between;gap:20px;border-top:1px solid var(--line);padding-top:16px;font-size:15px}.pn a,.pn span{flex:1}.pn a:last-child{text-align:right}footer{border-top:1px solid var(--line);padding:24px 0 48px;color:var(--muted);font-size:15px}footer p{margin:0 0 10px}";
+// ---------- the Worker's own pages: one per entry, the archive by year, the water report ----------
+// Words only these pages use; the rest come from the homepage's dictionary, through siteCore
+const PW = {
+  en: {
+    back: "Back to the record", gone: "That entry is no longer on the site.", site: "Atlantic Station, 355 Atlantic Street, Stamford CT",
+    fromLog: "From the resident-run maintenance log for Atlantic Station, 355 Atlantic Street, Stamford, CT.",
+    since: "On this site since {date}", changed: "last changed {date}", yearAll: "All {year} entries", count: "{n} entries", count1: "1 entry",
+    arTitle: "All entries by year | Atlantic Station, 355 Atlantic Street, Stamford",
+    arDesc: "Every dated entry in the resident-run maintenance log for Atlantic Station, 355 Atlantic Street, Stamford, CT, listed by year with a link to each record.",
+    arH1: "Every entry in the log, by year",
+    arLead: "{n} entries for Atlantic Station at 355 Atlantic Street ({first} – {last}), newest first. Each title opens that entry's own page.",
+    arYears: "Years",
+    wTitle: "Water interruptions at 355 Atlantic Street in Stamford | Atlantic Station resident log",
+    wDesc: "Dated record of water and hot water interruptions at Atlantic Station, 355 Atlantic Street, Stamford, CT: unplanned outages and scheduled shutoffs by floor.",
+    wH1: "Water interruptions at 355 Atlantic Street in Stamford", wKicker: "Atlantic Station · resident-run maintenance log",
+    wLead: "A dated list of every water and hot water interruption in the residents' log for Atlantic Station. Scheduled work is kept apart from unplanned outages, and the building's own notices are kept apart from what residents reported themselves.",
+    wAsOf: "Figures as of {date}",
+    wSum1: "The log holds {u} unplanned water and plumbing incidents and {s} scheduled water shutoffs at 355 Atlantic Street ({first} – {last}).",
+    wSumSrc: "{ub} of the unplanned incidents come from the building's own notices to residents. The other {uc} were reported by residents and are listed with the resident reports below.",
+    wSumSrc1: "{ub} of the unplanned incidents come from the building's own notices to residents. The other one was reported by residents and is listed with the resident reports below.",
+    wSum2: "Going by the building's notices alone, water or hot water was interrupted on {a} separate days, {un} of them because of an unplanned outage. Floors 17–26 were affected on {n} of those days and floors 6–16 on {lo}.",
+    wSumCal: "The calendar on the homepage counts every source together: building notices, resident reports, and heating entries that cut hot water. By that count, water or hot water was interrupted on floors 17–26 on {n} separate days, {u} of them unplanned, and on {a} days counting any floor.",
+    wSumOpen: "{n} are still going.", wSumOpen1: "1 is still going.",
+    wSum3: "In all, residents have added {r} tickets and reports about water. They are listed separately at the end because they are self-reported and not verified.",
+    wHvac: "{n} heating entries also mention hot water (the boilers supply both). They are filed under heating and are not in the lists below.",
+    wYearH: "By year", thYear: "Year", thU: "Unplanned, building notices", thS: "Scheduled", thR: "Reported by residents", total: "Total",
+    wUH: "Unplanned interruptions", wUNote: "Outages, leaks, emergency shutoffs and discolored water that the building told residents about as they happened, not ahead of time. Newest first.",
+    wSH: "Scheduled shutoffs", wSNote: "Work the building announced ahead of time, dated on the days the water was off. Newest first.",
+    wNH: "Announcements about the water system", wRH: "Reported by residents",
+    wRNote: "Tickets, reports and summaries of the residents' chat about water. These are self-reported and have not been verified by the building or anyone else. Newest first.",
+    wSrc: "Source: {s}", srcNotice: "building notice", srcEditor: "added by the site's editor", srcChat: "residents' chat, summarized (self-reported)", srcTicket: "resident ticket (self-reported)", srcReport: "resident report (self-reported)",
+    wHowH: "How to read this",
+    wHowEst: "A duration written with ≈ is worked out from the times on the building's emails, from the first notice to the one saying service was back, so it is close but not exact. “Not announced” means the building never said when service returned.",
+    wCiteH: "Citing this report", wCite: "Residents of 355 Atlantic Street. “Water interruptions at 355 Atlantic Street in Stamford.” {url}. Figures as of {date}.",
+    wCiteNote: "Each title above opens that entry's own page, which stays at the same address.", wAll: "See every water entry in the full log"
+  },
+  es: {
+    back: "Volver al registro", gone: "Esa entrada ya no está en el sitio.", site: "Atlantic Station, 355 Atlantic Street, Stamford CT",
+    fromLog: "Del registro de mantenimiento que llevan los residentes de Atlantic Station, 355 Atlantic Street, Stamford, CT.",
+    since: "En este sitio desde el {date}", changed: "última modificación: {date}", yearAll: "Todas las entradas de {year}", count: "{n} entradas", count1: "1 entrada",
+    arTitle: "Todas las entradas por año | Atlantic Station, 355 Atlantic Street, Stamford",
+    arDesc: "Todas las entradas con fecha del registro de mantenimiento que llevan los residentes de Atlantic Station, 355 Atlantic Street, Stamford, CT, por año y con enlace a cada una.",
+    arH1: "Todas las entradas del registro, por año",
+    arLead: "{n} entradas de Atlantic Station, en 355 Atlantic Street ({first} – {last}), de la más reciente a la más antigua. Cada título abre la página de esa entrada.",
+    arYears: "Años",
+    wTitle: "Interrupciones de agua en 355 Atlantic Street, Stamford | Registro de residentes de Atlantic Station",
+    wDesc: "Registro con fechas de las interrupciones de agua y agua caliente en Atlantic Station, 355 Atlantic Street, Stamford, CT: cortes imprevistos y programados, por piso.",
+    wH1: "Interrupciones de agua en 355 Atlantic Street, Stamford", wKicker: "Atlantic Station · registro de mantenimiento de los residentes",
+    wLead: "Lista con fechas de cada interrupción de agua y agua caliente en el registro de los residentes de Atlantic Station. Los trabajos programados aparecen separados de las interrupciones imprevistas, y los avisos del edificio, separados de lo que reportaron los propios residentes.",
+    wAsOf: "Cifras al {date}",
+    wSum1: "El registro tiene {u} incidentes imprevistos de agua y plomería y {s} cortes de agua programados en 355 Atlantic Street ({first} – {last}).",
+    wSumSrc: "{ub} de los incidentes imprevistos provienen de los avisos del propio edificio. Los otros {uc} los reportaron residentes y aparecen abajo con los reportes de residentes.",
+    wSumSrc1: "{ub} de los incidentes imprevistos provienen de los avisos del propio edificio. El otro lo reportaron residentes y aparece abajo con los reportes de residentes.",
+    wSum2: "Según los avisos del edificio únicamente, el agua o el agua caliente se interrumpió en {a} días distintos, {un} de ellos por una interrupción imprevista. Los pisos 17–26 se vieron afectados en {n} de esos días y los pisos 6–16 en {lo}.",
+    wSumCal: "El calendario de la página principal cuenta todas las fuentes juntas: avisos del edificio, reportes de residentes y entradas de calefacción que cortaron el agua caliente. Según esa cuenta, el agua o el agua caliente se interrumpió en los pisos 17–26 en {n} días distintos, {u} de ellos imprevistos, y en {a} días contando cualquier piso.",
+    wSumOpen: "{n} siguen en curso.", wSumOpen1: "1 sigue en curso.",
+    wSum3: "En total, los residentes han agregado {r} solicitudes y reportes sobre el agua. Aparecen por separado al final porque son autorreportados y no están verificados.",
+    wHvac: "{n} entradas de calefacción también mencionan el agua caliente (las calderas dan ambas). Están archivadas como calefacción y no aparecen en las listas de abajo.",
+    wYearH: "Por año", thYear: "Año", thU: "Imprevistos, avisos del edificio", thS: "Programados", thR: "Reportados por residentes", total: "Total",
+    wUH: "Interrupciones imprevistas", wUNote: "Interrupciones, fugas, cortes de emergencia y agua turbia que el edificio comunicó a los residentes mientras ocurrían, no con anticipación. De la más reciente a la más antigua.",
+    wSH: "Cortes programados", wSNote: "Trabajos que el edificio anunció con anticipación, con la fecha de los días sin agua. Del más reciente al más antiguo.",
+    wNH: "Anuncios sobre el sistema de agua", wRH: "Reportado por residentes",
+    wRNote: "Solicitudes, reportes y resúmenes del chat de residentes sobre el agua. Son autorreportados y no los ha verificado el edificio ni nadie más. De lo más reciente a lo más antiguo.",
+    wSrc: "Fuente: {s}", srcNotice: "aviso del edificio", srcEditor: "agregado por el editor del sitio", srcChat: "chat de residentes, resumido (autorreportado)", srcTicket: "solicitud de residente (autorreportada)", srcReport: "reporte de residente (autorreportado)",
+    wHowH: "Cómo leer esto",
+    wHowEst: "Una duración escrita con ≈ se calcula con las horas de los correos del edificio, desde el primer aviso hasta el que dice que el servicio volvió, así que es cercana pero no exacta. “No anunciado” significa que el edificio nunca dijo cuándo volvió el servicio.",
+    wCiteH: "Cómo citar este informe", wCite: "Residentes de 355 Atlantic Street. “Interrupciones de agua en 355 Atlantic Street, Stamford.” {url}. Cifras al {date}.",
+    wCiteNote: "Cada título abre la página de esa entrada, que conserva siempre la misma dirección.", wAll: "Ver todas las entradas de agua en el registro completo"
+  }
+};
+function pw(lang, k, v) { let s = PW[lang === "es" ? "es" : "en"][k]; if (s == null) s = PW.en[k]; if (v) s = s.replace(/\{(\w+)\}/g, (m, n) => v[n] != null ? v[n] : m); return s; }
+const LD_PLACE = { "@type": "Place", name: "Atlantic Station", alternateName: "355 Atlantic Street", address: { "@type": "PostalAddress", streetAddress: "355 Atlantic Street", addressLocality: "Stamford", addressRegion: "CT", postalCode: "06901", addressCountry: "US" } };
+const LD_ORG = { "@type": "Organization", name: "Residents of 355 Atlantic Street" };
+function ldSite(site) { return { "@type": "WebSite", name: "355 Atlantic Street: the residents' maintenance record", url: site + "/" }; }
+const ENTRY_CSS = ":root{--bg:#F4F6F8;--paper:#FFFFFF;--ink:#1B2430;--muted:#5D6877;--line:#D8DDE3;--line-strong:#AEB7C2;--zebra:#F8FAFB;--hover:#EEF3F8;--harbor:#16202B;--harbor-ink:#E9EEF3;--harbor-muted:#A9B8C8;--chip:#E6EAEE;--chip-on:#1B2430;--chip-on-ink:#F4F6F8;--focus:#2B6CB0;--c-water:#2B6CB0;--c-hvac:#DD6B20;--c-elev:#6B46C1;--c-win:#2C7A7B;--c-fire:#C53030;--c-amen:#B7791F;--c-garage:#5B6779;--c-pm:#38A169;--c-clean:#0E9488;--c-you:#D53F8C;--c-other:#7C8B9A;--t-water:#1E4E80;--t-hvac:#93410F;--t-elev:#52309A;--t-win:#1B5657;--t-fire:#9B1F1F;--t-amen:#734A0C;--t-garage:#3F4957;--t-pm:#1F5F3A;--t-clean:#0A5A52;--t-you:#9C1F60;--t-other:#4F5B68;--amber:#C98A1B;--amber-ink:#8A5A0B;--ok:#2F855A;--mark:#FFF1B8;--bad:#B91C1C;}@media (prefers-color-scheme: dark){:root{--bg:#0F151C;--paper:#171F29;--ink:#E6EAEF;--muted:#A3AEBC;--line:#2A333E;--line-strong:#465262;--zebra:#1A222D;--hover:#232E3B;--harbor:#0B1118;--harbor-ink:#E9EEF3;--harbor-muted:#A0B0C2;--chip:#232D38;--chip-on:#E6EAEF;--chip-on-ink:#0F151C;--focus:#6FA6E8;--c-water:#4F8FD6;--c-hvac:#EE8A3F;--c-elev:#8F74E3;--c-win:#3FA79B;--c-fire:#E25C5C;--c-amen:#D4A040;--c-garage:#8A97A9;--c-pm:#4CBF7E;--c-clean:#2FB8AA;--c-you:#E86AA6;--c-other:#8C9BAA;--t-water:#9CC4F2;--t-hvac:#F6B27F;--t-elev:#C2B1F5;--t-win:#86D3C9;--t-fire:#F5A3A3;--t-amen:#EBC883;--t-garage:#BCC6D2;--t-pm:#94DDB3;--t-clean:#7FDACF;--t-you:#F4A9CB;--t-other:#BCC6D0;--amber:#E0A23A;--amber-ink:#E9B65E;--ok:#4CBF7E;--mark:#5A4A12;--bad:#F07A7A;}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:\"IBM Plex Sans\",system-ui,-apple-system,\"Segoe UI\",Helvetica,Arial,sans-serif;font-size:16px;line-height:1.55;font-variant-numeric:tabular-nums}a{color:inherit}h1{font-family:\"Fraunces\",\"Iowan Old Style\",Georgia,serif;font-weight:500;letter-spacing:-0.01em;font-size:36px;line-height:1.12;margin:0 0 14px}.wrap{max-width:760px;margin:0 auto;padding:0 24px}@media (max-width:600px){.wrap{padding:0 16px}h1{font-size:28px}}.skip{position:absolute;left:12px;top:-60px;z-index:5;background:var(--paper);color:var(--ink);padding:10px 14px;border-radius:8px;font-weight:600;text-decoration:none}.skip:focus{top:10px}:focus-visible{outline:2px solid var(--focus);outline-offset:2px}.nav{background:var(--harbor);color:var(--harbor-ink)}.nav .wrap{display:flex;align-items:center;gap:12px;height:56px}.brand{font-family:\"Fraunces\",Georgia,serif;font-size:18px;text-decoration:none;white-space:nowrap}.navr{margin-left:auto;display:flex;align-items:center;gap:14px}.lang{border:1px solid rgba(255,255,255,.25);border-radius:8px;padding:7px 10px;font-size:14px;line-height:1.2;text-decoration:none;white-space:nowrap}.back{color:var(--harbor-muted);text-decoration:none;font-size:15px;white-space:nowrap;padding:10px 0}@media (max-width:480px){.brand{font-size:16px}.navr{gap:10px}.back{font-size:14px}}@media (max-width:420px){.nav .wrap{padding:0 12px;gap:8px}.brand{font-size:15px}.lang{padding:7px 8px;font-size:13px}}@media (max-width:400px){.back{display:none}}main.wrap{padding-top:32px;padding-bottom:48px}.kicker{font-size:14px;color:var(--muted);margin:0 0 8px}.meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;color:var(--muted);font-size:15px;margin:0 0 18px}.pill{display:inline-block;padding:2px 9px;border-radius:12px;font-size:14px;line-height:1.4;color:var(--pt);background:color-mix(in srgb,var(--pc) 13%,transparent);border:1px solid color-mix(in srgb,var(--pc) 28%,transparent)}.pill.tk{background:transparent;border-style:dashed}.typ{color:var(--ink)}.typ.u{font-weight:600;color:var(--t-fire)}.typ.r{font-weight:600;color:var(--t-you)}.st{display:inline-block;font-size:13px;font-weight:600;padding:1px 8px;border-radius:10px;background:color-mix(in srgb,var(--amber) 18%,transparent);color:var(--amber-ink);border:1px solid color-mix(in srgb,var(--amber) 40%,transparent)}.desc{font-size:17px;margin:0 0 16px;white-space:pre-line;overflow-wrap:anywhere}.updates{margin:0 0 18px;padding-left:20px}.updates li{margin:0 0 4px}.photos{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 8px}.photos img{width:230px;max-width:100%;height:auto;aspect-ratio:4/3;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}.actions{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0}.btn{display:inline-flex;align-items:center;background:var(--ink);color:var(--bg);text-decoration:none;font-weight:600;font-size:15px;padding:11px 18px;border-radius:8px;min-height:44px}.btn.secondary{background:transparent;color:var(--ink);border:1px solid var(--line-strong)}.callout{border-left:3px solid var(--amber);padding:10px 16px;background:var(--paper);border-radius:0 10px 10px 0;margin:24px 0;color:var(--muted);font-size:15px}.callout p{margin:0}.pn{display:flex;justify-content:space-between;gap:20px;border-top:1px solid var(--line);padding-top:16px;font-size:15px}.pn a,.pn span{flex:1}.pn a:last-child{text-align:right}footer{border-top:1px solid var(--line);padding:24px 0 48px;color:var(--muted);font-size:15px}footer p{margin:0 0 10px}.flinks{display:flex;flex-wrap:wrap;gap:2px 20px;margin:0 0 14px}.flinks a{display:inline-flex;align-items:center;min-height:36px;font-weight:600;color:var(--ink);text-underline-offset:3px}.rec{color:var(--muted);font-size:14px;margin:0 0 4px}.rel{margin:-8px 0 0}";
+// What the archive and the water report add to that
+const LIST_CSS = ".lead{font-size:17px;margin:0 0 10px;max-width:68ch}.note{color:var(--muted);font-size:15px;margin:0 0 6px;max-width:68ch}h2{font-family:\"Fraunces\",\"Iowan Old Style\",Georgia,serif;font-weight:500;font-size:26px;line-height:1.2;margin:38px 0 6px;scroll-margin-top:12px}h2 small{font-family:\"IBM Plex Sans\",system-ui,sans-serif;font-size:14px;font-weight:400;color:var(--muted);margin-left:8px;white-space:nowrap}h3{font-size:17px;font-weight:600;margin:0;line-height:1.35}h3 a,.list a{text-underline-offset:3px;text-decoration-color:var(--line-strong);overflow-wrap:anywhere}.years{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 0;padding:0;list-style:none}.years a{display:inline-flex;align-items:center;min-height:40px;padding:6px 14px;border:1px solid var(--line-strong);border-radius:8px;text-decoration:none;font-weight:600;font-size:15px;background:var(--paper)}.list{list-style:none;margin:8px 0 0;padding:0;border-top:1px solid var(--line)}.list li{display:grid;grid-template-columns:76px 1fr;gap:2px 14px;padding:9px 0;border-bottom:1px solid var(--line)}.list time{color:var(--muted);font-size:15px;white-space:nowrap}.list a{font-weight:600}.list .m{grid-column:2;color:var(--muted);font-size:14px}@media (max-width:480px){.list li{grid-template-columns:1fr}.list .m{grid-column:1}}.recs{list-style:none;margin:10px 0 0;padding:0;border-top:1px solid var(--line)}.recs li{padding:14px 0;border-bottom:1px solid var(--line)}.recs p{margin:0}.recs .when{color:var(--muted);font-size:14.5px;margin:0 0 2px}.recs .when .st{margin-left:6px}.recs .x{margin:4px 0 0;overflow-wrap:anywhere}.recs .src{color:var(--muted);font-size:14px;margin:4px 0 0}.sum{background:var(--paper);border:1px solid var(--line);border-left:4px solid var(--focus);border-radius:0 10px 10px 0;padding:14px 18px;margin:18px 0 8px}.sum p{margin:0 0 8px}.sum p:last-child{margin:0}.sum .asof{font-size:14px;color:var(--muted);font-weight:600}table.yr{border-collapse:collapse;margin:10px 0 0;width:100%;max-width:580px;font-size:15px}table.yr th,table.yr td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:right}table.yr th:first-child,table.yr td:first-child{text-align:left}table.yr thead th{font-weight:600;color:var(--muted);font-size:14px;vertical-align:bottom}table.yr tfoot th,table.yr tfoot td{font-weight:600;border-bottom:0}.how{margin:8px 0 0;padding-left:20px}.how li{margin:0 0 8px;max-width:70ch}.cite{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:10px 0 8px;font-size:15px;overflow-wrap:anywhere}";
+
+// The frame these pages share: the head, the dark bar with the language switch, and a footer that links to the log,
+// the archive and the water report
+function pageTop(env, t, lang, path, title, extra, css) {
+  const lq = lang === "es" ? "?lang=es" : "", other = lang === "es" ? "en" : "es";
+  return '<!DOCTYPE html>\n<html lang="' + lang + '">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>' + esc(title) + '</title>\n' + extra +
+    '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="alternate" type="application/rss+xml" title="355 Atlantic Street: outages and repairs" href="' + esc(env.API_ORIGIN) + '/feed.xml">\n' +
+    '<link rel="preconnect" href="https://fonts.googleapis.com">\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">\n<style>' + ENTRY_CSS + (css || "") + '</style>\n</head>\n<body>\n' +
+    '<a class="skip" href="#main">' + esc(t("skip")) + '</a>\n<header class="nav"><div class="wrap"><a class="brand" href="/' + lq + '">355 Atlantic Street</a><div class="navr"><a class="lang" href="' + esc(path) + (lang === "es" ? "" : "?lang=es") + '" hreflang="' + other + '" lang="' + other + '">' + esc(t("lang.other")) + '</a><a class="back" href="/' + lq + '">' + esc(pw(lang, "back")) + '</a></div></div></header>\n';
+}
+function pageFoot(t, lang) {
+  const lq = lang === "es" ? "?lang=es" : "";
+  return '<footer><div class="wrap"><p class="flinks"><a href="/' + lq + '#log-h">' + esc(t("nav.log")) + '</a> <a href="/archive/' + lq + '">' + esc(t("scope.archive")) + '</a> <a href="/water-interruptions/' + lq + '">' + esc(t("scope.water")) + '</a></p><p>' + esc(t("meth.keep.p5")) + '</p><p>' + esc(t("foot.p3")) + '</p></div></footer>\n</body>\n</html>\n';
+}
+// The head tags a page needs for search engines and link previews
+function pageMeta(canon, title, desc, type, image, ld) {
+  return '<meta name="description" content="' + esc(desc) + '">\n<link rel="canonical" href="' + esc(canon) + '">\n' +
+    '<meta property="og:title" content="' + esc(title) + '">\n<meta property="og:description" content="' + esc(desc) + '">\n<meta property="og:type" content="' + type + '">\n<meta property="og:url" content="' + esc(canon) + '">\n<meta property="og:image" content="' + esc(image) + '">\n<meta property="og:site_name" content="355 Atlantic Street">\n<meta name="twitter:card" content="summary_large_image">\n' +
+    '<script type="application/ld+json">' + safeJson(ld) + '</script>\n';
+}
+function timeTag(C, d, month) { return '<time datetime="' + esc(month ? String(d).slice(0, 7) : d) + '">' + esc(month ? C.fmtRow({ m: true, d: d }) : C.fmt(d)) + '</time>'; }
+// The newest date on which anything in the list reached the site or changed, when that is known. Entries from before
+// those dates were kept carry none, so until a live entry has one the answer is "not known" rather than an old date.
+function lastChange(list) {
+  let last = "", live = false;
+  for (const r of list) { const d = r.md || r.pd || ""; if (!d) continue; if (d > last) last = d; if (r.kind === "report" || r.src !== "base") live = true; }
+  return live ? last : "";
+}
+
+// What the water report lists: the building's water entries, residents' reports filed under water, and tickets about
+// hot water (a ticket about a cracked sink is plumbing, but not an interruption)
+function inWaterReport(r) { return r.kind === "report" ? r.c === "water" : r.c === "you" ? r.g === "hotwater" : r.c === "water"; }
+
 // One entry on its own page: /entry/<id> (add ?lang=es for Spanish labels; the entry's own words stay as written)
 async function entryPage(env, ctx, url) {
   let id = "";
@@ -2327,35 +2510,35 @@ async function entryPage(env, ctx, url) {
   const R = await siteRecord(env, lang, ctx), C = R.C, t = C.t, site = env.SITE_ORIGIN, lq = lang === "es" ? "?lang=es" : "";
   const all = R.rows.concat(R.reps);
   const r = all.find(x => x.id === id);
-  const head = (title, extra) => '<!DOCTYPE html>\n<html lang="' + lang + '">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>' + esc(title) + '</title>\n' + extra +
-    '<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n<link rel="alternate" type="application/rss+xml" title="355 Atlantic Street: outages and repairs" href="' + esc(env.API_ORIGIN) + '/feed.xml">\n' +
-    '<link rel="preconnect" href="https://fonts.googleapis.com">\n<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">\n<style>' + ENTRY_CSS + '</style>\n</head>\n<body>\n' +
-    '<a class="skip" href="#main">' + esc(t("skip")) + '</a>\n<header class="nav"><div class="wrap"><a class="brand" href="/' + lq + '">355 Atlantic Street</a><div class="navr"><a class="lang" href="' + esc(url.pathname) + (lang === "es" ? "" : "?lang=es") + '" hreflang="' + (lang === "es" ? "en" : "es") + '" lang="' + (lang === "es" ? "en" : "es") + '">' + esc(t("lang.other")) + '</a><a class="back" href="/' + lq + '">' + esc(lang === "es" ? "Volver al registro" : "Back to the record") + '</a></div></div></header>\n';
-  const foot = '<footer><div class="wrap"><p>' + esc(t("meth.keep.p5")) + '</p><p>' + esc(t("foot.p3")) + '</p></div></footer>\n</body>\n</html>\n';
+  const foot = pageFoot(t, lang);
   if (!r) {
-    const gone = lang === "es" ? "Esa entrada ya no está en el sitio." : "That entry is no longer on the site.";
-    return html(head(gone, '<meta name="robots" content="noindex">\n') + '<main class="wrap" id="main"><p class="kicker">' + esc(t("hero.kicker")) + '</p><h1>' + esc(gone) + '</h1><p class="actions"><a class="btn" href="/' + lq + '#log-h">' + esc(t("hero.browse")) + '</a></p></main>\n' + foot, 404, { "Cache-Control": "public, max-age=60" });
+    const gone = pw(lang, "gone");
+    return html(pageTop(env, t, lang, url.pathname, gone, '<meta name="robots" content="noindex">\n') + '<main class="wrap" id="main"><p class="kicker">' + esc(t("hero.kicker")) + '</p><h1>' + esc(gone) + '</h1><p class="actions"><a class="btn" href="/' + lq + '#log-h">' + esc(t("hero.browse")) + '</a></p></main>\n' + foot, 404, { "Cache-Control": "public, max-age=60" });
   }
   const rep = r.kind === "report", ticket = r.c === "you";
   const canon = site + "/entry/" + encodeURIComponent(r.id);
   const typeName = rep ? t("type.report") : ticket ? t("type.R") : t("type." + r.t);
+  const catLabel = rep || ticket ? C.tcatName(r.cat) : C.catName(r.c);
   const when = C.fmtRow(r) + (!r.open && r.e && r.e > r.d ? " " + (r.est ? t("toDate", { date: t("aboutDate", { date: C.fmt(r.e) }) }) : t("toDate", { date: C.fmt(r.e) })) : "");
   const place = r.w ? C.placeName(r.w) + (r.stack ? ", " + t("lineOf", { x: r.stack }) : "") : "";
-  const title = r.s + ", " + C.fmtRow(r) + ": " + t("doc.title").split(": ")[0];
-  let desc = [typeName, place, when].filter(Boolean).join(" · ") + ". " + String(r.x || t("doc.desc")).replace(/\s+/g, " ").trim();
+  const state = r.open ? t("stillGoing") : rep && r.e ? t("resolvedOn", { date: C.fmt(r.e) }) : r.status === "resolved" ? t("resolved") : "";
+  const title = r.s + ", " + C.fmtRow(r) + ": " + pw(lang, "site");
+  // The description is this entry's own: what kind of thing it was, where, when and how it stands, then its words
+  // (an entry with no words of its own says where it comes from instead)
+  let desc = [typeName, catLabel, place, when, state, r.dur ? C.durT(r.dur) : ""].filter(Boolean).join(" · ") + ". " + (String(r.x || "").replace(/\s+/g, " ").trim() || pw(lang, "fromLog"));
   if (desc.length > 220) desc = desc.slice(0, 218).replace(/\s+\S*$/, "") + "…";
   const img = (r.img || [])[0];
   const image = img ? env.API_ORIGIN + "/img/" + encodeURIComponent(img) : site + "/og.png";
-  const last = r.lastConfirmed && r.lastConfirmed > r.d ? r.lastConfirmed : (r.e && r.e > r.d ? r.e : r.d);
-  const ld = { "@context": "https://schema.org", "@type": "Article", headline: r.s, datePublished: r.m ? r.d.slice(0, 7) : r.d, dateModified: r.m ? r.d.slice(0, 7) : last, mainEntityOfPage: canon, image: image,
-    isPartOf: { "@type": "WebSite", name: "355 Atlantic Street: the residents' maintenance record", url: site + "/" },
-    about: { "@type": "Place", name: "Atlantic Station", alternateName: "355 Atlantic Street", address: { "@type": "PostalAddress", streetAddress: "355 Atlantic Street", addressLocality: "Stamford", addressRegion: "CT", postalCode: "06901", addressCountry: "US" } },
-    author: { "@type": "Organization", name: "Residents of 355 Atlantic Street" }, publisher: { "@type": "Organization", name: "Residents of 355 Atlantic Street" } };
-  const meta = '<meta name="description" content="' + esc(desc) + '">\n<link rel="canonical" href="' + esc(canon) + '">\n' +
-    '<meta property="og:title" content="' + esc(r.s + " · " + C.fmtRow(r)) + '">\n<meta property="og:description" content="' + esc(desc) + '">\n<meta property="og:type" content="article">\n<meta property="og:url" content="' + esc(canon) + '">\n<meta property="og:image" content="' + esc(image) + '">\n<meta property="og:site_name" content="355 Atlantic Street">\n<meta name="twitter:card" content="summary_large_image">\n' +
-    '<script type="application/ld+json">' + safeJson(ld) + '</script>\n';
+  // Dates: the day the entry reached the site and the day it last changed, only where those are on record (see
+  // pageDates). The day the incident itself happened is what the entry covers, not when it was published.
+  const ld = { "@context": "https://schema.org", "@type": "Article", headline: r.s, mainEntityOfPage: canon, image: image,
+    temporalCoverage: r.m ? r.d.slice(0, 7) : (!r.open && r.e && r.e > r.d ? r.d + "/" + r.e : r.d),
+    isPartOf: ldSite(site), about: LD_PLACE, author: LD_ORG, publisher: LD_ORG };
+  if (r.pd) ld.datePublished = r.pd;
+  if (r.md || r.pd) ld.dateModified = r.md || r.pd;
+  const meta = pageMeta(canon, r.s + " · " + C.fmtRow(r), desc, "article", image, ld);
   const k = C.catOf(rep || ticket ? r.cat : r.c).k;
-  const bits = ['<span class="pill' + (ticket ? " tk" : "") + '" style="--pc:var(--c-' + k + ');--pt:var(--t-' + k + ')">' + esc(rep || ticket ? C.tcatName(r.cat) : C.catName(r.c)) + '</span>',
+  const bits = ['<span class="pill' + (ticket ? " tk" : "") + '" style="--pc:var(--c-' + k + ');--pt:var(--t-' + k + ')">' + esc(catLabel) + '</span>',
     '<span class="typ ' + (rep ? "r" : esc(String(r.t).toLowerCase())) + '">' + esc(typeName) + '</span>', '<span>' + esc(when) + '</span>'];
   if (place) bits.push('<span>' + esc(place) + '</span>');
   if (r.open) bits.push('<span class="st">' + esc(t("stillGoing")) + '</span><span>' + esc(t("dayN", { n: Math.round((R.TODAY - r.ts) / 86400000) + 1 })) + '</span>');
@@ -2365,6 +2548,9 @@ async function entryPage(env, ctx, url) {
   if (r.copies > 1) bits.push('<span>' + esc(t("forwardedBy", { n: r.copies })) + '</span>');
   const ups = (r.updates || []).filter(u => u && u.d && u.text).slice().sort((a, b) => String(a.d).localeCompare(String(b.d)));
   const photos = (r.img || []).map(i => '<a href="' + esc(env.API_ORIGIN) + '/img/' + encodeURIComponent(i) + '"><img src="' + esc(env.API_ORIGIN) + '/img/' + encodeURIComponent(i) + '?s=t" alt="' + esc(t("rp.photoAlt", { t: r.s })) + '" loading="lazy" width="400" height="300"></a>').join("");
+  const stamp = [r.pd ? esc(pw(lang, "since", { date: "\u0000" })).replace("\u0000", timeTag(C, r.pd)) : "", r.md ? esc(pw(lang, "changed", { date: "\u0000" })).replace("\u0000", timeTag(C, r.md)) : ""].filter(Boolean).join(" · ");
+  const year = r.d.slice(0, 4);
+  const rel = (inWaterReport(r) ? '<a href="/water-interruptions/' + lq + '">' + esc(t("scope.water")) + '</a> ' : '') + '<a href="/archive/' + lq + '#y' + esc(year) + '">' + esc(pw(lang, "yearAll", { year: year })) + '</a>';
   // Neighbours in time, so every entry page links to two more
   const at = R.ord.indexOf(r.id), near = k => (at >= 0 && R.ord[k] !== undefined ? all.find(x => x.id === R.ord[k]) : undefined);
   const older = near(at - 1), newer = near(at + 1);
@@ -2373,21 +2559,107 @@ async function entryPage(env, ctx, url) {
     (r.x ? '<p class="desc">' + esc(r.x) + '</p>\n' : '') +
     (ups.length ? '<ul class="updates">' + ups.map(u => '<li>' + esc(t("updateOn", { date: C.fmtShort(C.parse(u.d).getTime()), text: u.text })) + '</li>').join("") + '</ul>\n' : '') +
     (photos ? '<div class="photos">' + photos + '</div>\n' : '') +
+    (stamp ? '<p class="rec">' + stamp.charAt(0).toUpperCase() + stamp.slice(1) + '</p>\n' : '') +
     '<p class="actions"><a class="btn" href="/' + lq + (rep ? "#report-" : "#entry-") + encodeURIComponent(r.id) + '">' + esc(t("hero.browse")) + '</a><a class="btn secondary" href="/submit.html' + lq + (rep ? "#report" : ticket ? "#ticket" : "") + '">' + esc(rep ? t("rp.add") : ticket ? t("tk.add") : t("hero.add")) + '</a></p>\n' +
+    '<p class="flinks rel">' + rel + '</p>\n' +
     '<div class="callout"><p>' + esc(keep) + '</p></div>\n' +
     ((older || newer) ? '<nav class="pn">' + (older ? '<a href="/entry/' + encodeURIComponent(older.id) + lq + '" rel="prev">← ' + esc(older.s) + '</a>' : '<span></span>') + (newer ? '<a href="/entry/' + encodeURIComponent(newer.id) + lq + '" rel="next">' + esc(newer.s) + ' →</a>' : '') + '</nav>\n' : '') +
     '</main>\n';
-  return html(head(title, meta) + body + foot, 200, { "Cache-Control": "public, max-age=300" });
+  return html(pageTop(env, t, lang, url.pathname, title, meta) + body + foot, 200, { "Cache-Control": "public, max-age=300" });
 }
+
+// Every entry, newest first, under a heading per year: /archive/ (plain links, for readers and search engines alike)
+async function archivePage(env, ctx, url) {
+  const lang = url.searchParams.get("lang") === "es" ? "es" : "en";
+  const R = await siteRecord(env, lang, ctx), C = R.C, t = C.t, site = env.SITE_ORIGIN, lq = lang === "es" ? "?lang=es" : "";
+  const all = R.rows.concat(R.reps).filter(r => /^\d{4}-\d{2}-\d{2}$/.test(r.d)).sort((a, b) => byTime(b, a));
+  const years = [], by = {};
+  for (const r of all) { const y = r.d.slice(0, 4); if (!by[y]) { by[y] = []; years.push(y); } by[y].push(r); }
+  const count = n => pw(lang, n === 1 ? "count1" : "count", { n: n });
+  const day = r => { const x = C.parse(r.d), mon = C.MONTHS[lang][x.getUTCMonth()]; return r.m ? mon : lang === "es" ? x.getUTCDate() + " " + mon : mon + " " + x.getUTCDate(); };
+  const kind = r => r.kind === "report" ? t("type.report") : r.c === "you" ? t("type.R") : t("type." + r.t);
+  const cat = r => r.kind === "report" || r.c === "you" ? C.tcatName(r.cat) : C.catName(r.c);
+  const item = r => '<li><time datetime="' + esc(r.m ? r.d.slice(0, 7) : r.d) + '">' + esc(day(r)) + '</time> <a href="/entry/' + encodeURIComponent(r.id) + lq + '">' + esc(r.s) + '</a> <span class="m">' +
+    esc([kind(r), cat(r), r.w ? C.placeName(r.w) : ""].filter(Boolean).join(" · ")) + (r.open ? ' · <strong>' + esc(t("stillGoing")) + '</strong>' : '') + '</span></li>';
+  const canon = site + "/archive/", title = pw(lang, "arTitle"), desc = pw(lang, "arDesc"), changed = lastChange(all);
+  const ld = { "@context": "https://schema.org", "@type": "CollectionPage", name: pw(lang, "arH1"), url: canon, inLanguage: lang, isPartOf: ldSite(site), about: LD_PLACE, publisher: LD_ORG };
+  if (changed) ld.dateModified = changed;
+  const lead = all.length ? pw(lang, "arLead", { n: all.length, first: C.fmtRow(all[all.length - 1]), last: C.fmtRow(all[0]) }) : "";
+  const body = '<main class="wrap" id="main">\n<p class="kicker">' + esc(t("hero.kicker")) + '</p>\n<h1>' + esc(pw(lang, "arH1")) + '</h1>\n<p class="lead">' + esc(lead) + '</p>\n' +
+    '<nav aria-label="' + esc(pw(lang, "arYears")) + '"><ul class="years">' + years.map(y => '<li><a href="#y' + y + '">' + y + '</a></li>').join("") + '</ul></nav>\n' +
+    years.map(y => '<section aria-labelledby="y' + y + '">\n<h2 id="y' + y + '">' + y + ' <small>' + esc(count(by[y].length)) + '</small></h2>\n<ul class="list">\n' + by[y].map(item).join("\n") + '\n</ul>\n</section>\n').join("") +
+    '</main>\n';
+  return html(pageTop(env, t, lang, "/archive/", title, pageMeta(canon, title, desc, "website", site + "/og.png", ld), LIST_CSS) + body + pageFoot(t, lang), 200, { "Cache-Control": "public, max-age=300" });
+}
+
+// The water report: /water-interruptions/. Every water and hot water entry that came from a building notice,
+// unplanned ones apart from scheduled ones, then what residents reported themselves (tickets, reports and the entries
+// summarized from their chat), labelled as such. It is drawn from the record on each request, so its counts are
+// always the homepage's counts: the homepage's "unplanned water and plumbing incidents" is U below.
+async function waterPage(env, ctx, url) {
+  const lang = url.searchParams.get("lang") === "es" ? "es" : "en";
+  const R = await siteRecord(env, lang, ctx), C = R.C, t = C.t, site = env.SITE_ORIGIN, lq = lang === "es" ? "?lang=es" : "", TODAY = R.TODAY, DAY = 86400000;
+  const W = (k, v) => pw(lang, k, v);
+  const newest = (a, b) => (b.ts - a.ts) || (b.i - a.i);
+  const inc = R.rows.filter(r => r.c === "water");
+  const U = inc.filter(r => r.t === "U").sort(newest), S = inc.filter(r => r.t === "S").sort(newest), N = inc.filter(r => r.t !== "U" && r.t !== "S").sort(newest);
+  const UB = U.filter(r => r.src !== "discord"), UC = U.filter(r => r.src === "discord");   // from a building notice; from the residents' chat
+  const res = UC.concat(R.rows.filter(r => r.c === "you" && inWaterReport(r)), R.reps.filter(inWaterReport)).sort(newest);
+  const heat = R.rows.filter(r => r.c !== "water" && r.c !== "you" && r.g === "hotwater").length;
+  // Days with water interrupted, from the building's notices only (an entry dated to a month has no days to count)
+  const any = {}, unp = {}, up = {}, low = {};
+  UB.concat(S).forEach(r => { if (r.m) return; for (let ts = r.ts; ts <= Math.min(r.te, TODAY); ts += DAY) { const k = C.iso(ts); any[k] = 1; if (r.t === "U") unp[k] = 1; if (C.reachesUpper(r.w)) up[k] = 1; if (C.reachesLower(r.w)) low[k] = 1; } });
+  // ...and the count the homepage calendar shows (every source, the rule in index.html's calendar), so the two pages can be squared
+  const cu = {}, cuu = {}, ca = {};
+  R.rows.concat(R.reps).forEach(r => { if (r.t === "N" || r.m || !(r.c === "water" || r.g === "hotwater")) return; for (let ts = r.ts; ts <= r.te; ts += DAY) { const k = C.iso(ts); ca[k] = 1; if (C.reachesUpper(r.w)) { cu[k] = 1; if (r.t === "U" || r.t === "R") cuu[k] = 1; } } });
+  const span = U.concat(S).sort((a, b) => a.ts - b.ts), open = U.concat(S).filter(r => r.open).length;
+  const years = {};
+  const tally = (list, k) => list.forEach(r => { const y = r.d.slice(0, 4); if (!years[y]) years[y] = { u: 0, s: 0, r: 0 }; years[y][k]++; });
+  tally(UB, "u"); tally(S, "s"); tally(res, "r");
+  const srcOf = r => r.kind === "report" ? W("srcReport") : r.c === "you" ? W("srcTicket") : r.src === "discord" ? W("srcChat") : r.src === "admin" ? W("srcEditor") : W("srcNotice");
+  const item = r => {
+    const bits = [timeTag(C, r.d, r.m) + (!r.open && r.e && r.e > r.d ? " " + esc(r.est ? t("toDate", { date: t("aboutDate", { date: C.fmt(r.e) }) }) : t("toDate", { date: C.fmt(r.e) })) : "")];
+    if (r.w) bits.push(esc(C.placeName(r.w) + (r.stack ? ", " + t("lineOf", { x: r.stack }) : "")));
+    if (r.dur) bits.push(esc(C.durT(r.dur)));
+    return '<li><p class="when">' + bits.join(" · ") + (r.open ? ' <span class="st">' + esc(t("stillGoing")) + '</span>' : '') + '</p><h3><a href="/entry/' + encodeURIComponent(r.id) + lq + '">' + esc(r.s) + '</a></h3>' +
+      (r.x ? '<p class="x">' + esc(r.x) + '</p>' : '') + '<p class="src">' + esc(W("wSrc", { s: srcOf(r) })) + '</p></li>';
+  };
+  const part = (id, head, note, list) => list.length ? '<section aria-labelledby="' + id + '">\n<h2 id="' + id + '">' + esc(head) + ' <small>' + esc(W(list.length === 1 ? "count1" : "count", { n: list.length })) + '</small></h2>\n' + (note ? '<p class="note">' + esc(note) + '</p>\n' : '') + '<ol class="recs">\n' + list.map(item).join("\n") + '\n</ol>\n</section>\n' : '';
+  const canon = site + "/water-interruptions/", title = W("wTitle"), desc = W("wDesc"), changed = lastChange(U.concat(S, N, res));
+  const ld = { "@context": "https://schema.org", "@type": "Report", headline: W("wH1"), name: W("wH1"), url: canon, mainEntityOfPage: canon, inLanguage: lang, image: site + "/og.png", isPartOf: ldSite(site), about: LD_PLACE, author: LD_ORG, publisher: LD_ORG };
+  if (span.length) ld.temporalCoverage = span[0].d.slice(0, span[0].m ? 7 : 10) + "/" + R.today;
+  if (changed) ld.dateModified = changed;
+  const sum = '<div class="sum">\n<p class="asof">' + esc(W("wAsOf", { date: "\u0000" })).replace("\u0000", timeTag(C, R.today)) + '</p>\n' +
+    (span.length ? '<p>' + esc(W("wSum1", { u: U.length, s: S.length, first: C.fmtRow(span[0]), last: C.fmtRow(span[span.length - 1]) })) + (open ? " " + esc(W(open === 1 ? "wSumOpen1" : "wSumOpen", { n: open })) : "") + '</p>\n' +
+      (UC.length ? '<p>' + esc(W(UC.length === 1 ? "wSumSrc1" : "wSumSrc", { ub: UB.length, uc: UC.length })) + '</p>\n' : '') +
+      '<p>' + esc(W("wSum2", { a: Object.keys(any).length, un: Object.keys(unp).length, n: Object.keys(up).length, lo: Object.keys(low).length })) + '</p>\n' +
+      '<p>' + esc(W("wSumCal", { n: Object.keys(cu).length, u: Object.keys(cuu).length, a: Object.keys(ca).length })) + '</p>\n' : '') +
+    (res.length ? '<p>' + esc(W("wSum3", { r: res.length })) + '</p>\n' : '') +
+    (heat ? '<p>' + esc(W("wHvac", { n: heat })) + '</p>\n' : '') + '</div>\n';
+  const ys = Object.keys(years).sort().reverse();
+  const table = ys.length ? '<section aria-labelledby="by-year">\n<h2 id="by-year">' + esc(W("wYearH")) + '</h2>\n<table class="yr"><thead><tr><th scope="col">' + esc(W("thYear")) + '</th><th scope="col">' + esc(W("thU")) + '</th><th scope="col">' + esc(W("thS")) + '</th><th scope="col">' + esc(W("thR")) + '</th></tr></thead>\n<tbody>' +
+    ys.map(y => '<tr><th scope="row">' + y + '</th><td>' + years[y].u + '</td><td>' + years[y].s + '</td><td>' + years[y].r + '</td></tr>').join("") +
+    '</tbody>\n<tfoot><tr><th scope="row">' + esc(W("total")) + '</th><td>' + UB.length + '</td><td>' + S.length + '</td><td>' + res.length + '</td></tr></tfoot></table>\n</section>\n' : '';
+  const how = '<section aria-labelledby="how">\n<h2 id="how">' + esc(W("wHowH")) + '</h2>\n<ul class="how">' + [t("meth.count.l1"), t("meth.count.l2"), t("meth.count.l3"), t("meth.count.l4"), W("wHowEst"), t("meth.keep.p3"), t("meth.keep.p4"), t("meth.keep.p1")].map(x => '<li>' + esc(x) + '</li>').join("") + '</ul>\n</section>\n';
+  const cite = '<section aria-labelledby="cite">\n<h2 id="cite">' + esc(W("wCiteH")) + '</h2>\n<p class="cite">' + esc(W("wCite", { url: canon, date: C.fmt(R.today) })) + '</p>\n<p class="note">' + esc(W("wCiteNote")) + '</p>\n' +
+    '<p class="actions"><a class="btn" href="/?' + (lang === "es" ? "lang=es&amp;" : "") + 'cats=water#log-h">' + esc(W("wAll")) + '</a><a class="btn secondary" href="/archive/' + lq + '">' + esc(t("scope.archive")) + '</a></p>\n</section>\n';
+  const body = '<main class="wrap" id="main">\n<p class="kicker">' + esc(W("wKicker")) + '</p>\n<h1>' + esc(W("wH1")) + '</h1>\n<p class="lead">' + esc(W("wLead")) + '</p>\n' + sum + table +
+    part("unplanned", W("wUH"), W("wUNote"), UB) + part("scheduled", W("wSH"), W("wSNote"), S) + part("announcements", W("wNH"), "", N) + part("residents", W("wRH"), W("wRNote"), res) + how + cite + '</main>\n';
+  return html(pageTop(env, t, lang, "/water-interruptions/", title, pageMeta(canon, title, desc, "article", site + "/og.png", ld), LIST_CSS) + body + pageFoot(t, lang), 200, { "Cache-Control": "public, max-age=300" });
+}
+// Every page the Worker serves, for search engines. A page's date is given only when it is on record (lastChange).
 async function siteMap(env, ctx) {
   const R = await siteRecord(env, "en", ctx), site = env.SITE_ORIGIN;
-  const day = r => { let d = r.m ? r.d : (r.lastConfirmed && r.lastConfirmed > r.d ? r.lastConfirmed : (r.e && r.e > r.d ? r.e : r.d)); if (!validDate(d) || d > R.today) d = validDate(r.d) && r.d <= R.today ? r.d : R.today; return d; };
+  const mod = d => (validDate(d) && d <= R.today ? '<lastmod>' + d + '</lastmod>' : '');
   const all = R.rows.concat(R.reps).sort((a, b) => b.ts - a.ts);
+  const changed = lastChange(all), water = lastChange(all.filter(inWaterReport));
   const alt = '<xhtml:link rel="alternate" hreflang="en" href="' + xmlEsc(site) + '/"/><xhtml:link rel="alternate" hreflang="es" href="' + xmlEsc(site) + '/?lang=es"/>';
   const body = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n' +
-    '<url><loc>' + xmlEsc(site) + '/</loc><lastmod>' + R.today + '</lastmod><changefreq>daily</changefreq><priority>1.0</priority>' + alt + '</url>\n' +
-    '<url><loc>' + xmlEsc(site) + '/?lang=es</loc><lastmod>' + R.today + '</lastmod><changefreq>daily</changefreq><priority>0.8</priority>' + alt + '</url>\n' +
-    all.map(r => '<url><loc>' + xmlEsc(site + "/entry/" + encodeURIComponent(r.id)) + '</loc><lastmod>' + day(r) + '</lastmod></url>').join("\n") + '\n</urlset>\n';
+    '<url><loc>' + xmlEsc(site) + '/</loc>' + mod(changed) + '<changefreq>daily</changefreq><priority>1.0</priority>' + alt + '</url>\n' +
+    '<url><loc>' + xmlEsc(site) + '/?lang=es</loc>' + mod(changed) + '<changefreq>daily</changefreq><priority>0.8</priority>' + alt + '</url>\n' +
+    '<url><loc>' + xmlEsc(site) + '/water-interruptions/</loc>' + mod(water) + '<priority>0.8</priority></url>\n' +
+    '<url><loc>' + xmlEsc(site) + '/archive/</loc>' + mod(changed) + '<priority>0.6</priority></url>\n' +
+    all.map(r => '<url><loc>' + xmlEsc(site + "/entry/" + encodeURIComponent(r.id)) + '</loc>' + mod(r.md || r.pd) + '</url>').join("\n") + '\n</urlset>\n';
   return new Response(body, { headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=900" } });
 }
 

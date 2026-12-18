@@ -1,6 +1,7 @@
-// The Worker draws parts of the site itself (the record written into the homepage, a page per entry). So that it
-// counts and words things exactly as the homepage does, the pieces it needs are copied out of index.html, verbatim,
-// into one function in api/worker.js: siteCore(TODAY, LANG), between the two marker comments.
+// The Worker draws parts of the site itself (the record written into the homepage, a page per entry, the archive by
+// year, the water report). So that it counts and words things exactly as the homepage does, the pieces it needs are
+// copied out of index.html, verbatim, into one function in api/worker.js: siteCore(TODAY, LANG), between the two
+// marker comments.
 //
 //   node api/gen-site.mjs          rewrite the block in api/worker.js from index.html
 //   node api/gen-site.mjs --check  exit 1 if the block in api/worker.js is out of date
@@ -30,7 +31,8 @@ const KEYS = ['skip', 'hero.kicker', 'hero.h1', 'hero.nothing', 'hero.more', 'he
   'since', 'dayN', 'started', 'updateOn', 'lastConfirmed', 'nowThrough', 'stillGoing', 'resolvedOn', 'resolved', 'toDate', 'aboutDate',
   'facts.upper', 'facts.lower', 'ago.today', 'ago.yesterday', 'ago.days', 'never', 'stats.problems', 'stats.water', 'stats.recent', 'cal.stat',
   'type.U', 'type.S', 'type.N', 'type.R', 'type.Rs', 'type.report', 'rp.anon', 'rp.by', 'rp.photoAlt', 'rp.add', 'tk.add', 'lineOf', 'forwardedBy',
-  'th.date', 'th.cat', 'th.where', 'th.type', 'meth.keep.p1', 'meth.keep.p2', 'meth.keep.p4', 'meth.keep.p5', 'foot.p3', 'doc.title', 'doc.desc'];
+  'th.date', 'th.cat', 'th.where', 'th.type', 'meth.keep.p1', 'meth.keep.p2', 'meth.keep.p3', 'meth.keep.p4', 'meth.keep.p5', 'foot.p3', 'doc.title', 'doc.desc',
+  'nav.log', 'showing', 'scope.water', 'scope.archive', 'meth.count.l1', 'meth.count.l2', 'meth.count.l3', 'meth.count.l4'];
 const words = { en: {}, es: {} };
 for (const l of ['en', 'es']) for (const k of KEYS) { if (dict[l][k] == null) throw new Error('index.html has no word ' + l + ' ' + k); words[l][k] = dict[l][k]; }
 
